@@ -256,6 +256,48 @@ export function getCurrentPlayerColor(state: MatchState): PlayerColor {
 }
 
 const DEFAULT_BOT_AVATARS = ['fox', 'comet', 'knight', 'gem', 'bolt', 'star', 'dice'] as const;
+export type DiceRng = () => number;
+
+const UINT32_RANGE = 0x1_0000_0000;
+
+function clampRandomUnit(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(1 - Number.EPSILON, value));
+}
+
+/** Uniform integer sampling with rejection to avoid modulo bias; Math.random is a safe fallback. */
+function secureRandomInt(maxExclusive: number): number {
+  const cryptoApi = globalThis.crypto;
+  if (cryptoApi && typeof cryptoApi.getRandomValues === 'function') {
+    try {
+      const limit = Math.floor(UINT32_RANGE / maxExclusive) * maxExclusive;
+      const sample = new Uint32Array(1);
+      let value: number;
+      do {
+        cryptoApi.getRandomValues(sample);
+        value = sample[0];
+      } while (value >= limit);
+      return value % maxExclusive;
+    } catch {
+      return Math.floor(Math.random() * maxExclusive);
+    }
+  }
+  return Math.floor(Math.random() * maxExclusive);
+}
+
+function secureRandomUnit(): number {
+  const cryptoApi = globalThis.crypto;
+  if (cryptoApi && typeof cryptoApi.getRandomValues === 'function') {
+    try {
+      const sample = new Uint32Array(1);
+      cryptoApi.getRandomValues(sample);
+      return sample[0] / UINT32_RANGE;
+    } catch {
+      return Math.random();
+    }
+  }
+  return Math.random();
+}
 
 export function createMatchState(config: MatchConfig, nowMs: number = Date.now()): MatchState {
   const turnOrder = getColorsForMatch(config.playerCount, config.humanColor);
@@ -298,6 +340,7 @@ export function createMatchState(config: MatchConfig, nowMs: number = Date.now()
       name,
       avatarId,
       isBot,
+      turnsWithoutSix: 0,
       stats: {
         captures: 0,
         sixesRolled: 0,
@@ -328,6 +371,7 @@ export function createMatchState(config: MatchConfig, nowMs: number = Date.now()
     turnOrder,
     currentTurnIndex: 0,
     phase: 'awaiting_roll',
+    lastDiceValue: 1,
     diceValue: null,
     consecutiveSixes: 0,
     validMoves: [],
@@ -457,8 +501,45 @@ function clonePlayers(
   };
 }
 
-export function rollRandomDice(rng: () => number = Math.random): number {
-  return Math.floor(rng() * 6) + 1;
+export function rollRandomDice(rng?: DiceRng): number {
+  return rng ? Math.floor(clampRandomUnit(rng()) * 6) + 1 : secureRandomInt(6) + 1;
+}
+
+/** Returns the per-player six probability before any same-turn protection override. */
+export function getSixProbability(state: MatchState, color: PlayerColor): number {
+  const player = state.players[color];
+  if (!player) return 1 / 6;
+
+  const playerTokens = state.tokens.filter((token) => token.color === color);
+  const lockedInYard = playerTokens.length > 0 && playerTokens.every((token) => token.progress === -1);
+  const missed = player.turnsWithoutSix;
+
+  if (lockedInYard) {
+    if (missed <= 1) return 0.25;
+    if (missed === 2) return 0.35;
+    if (missed === 3) return 0.5;
+    return 1;
+  }
+
+  if (missed < 4) return 1 / 6;
+  return Math.min(0.4, 1 / 6 + (missed - 3) * 0.05);
+}
+
+/** Rolls with symmetric bad-luck protection; injected RNG values make tests deterministic. */
+export function rollFairDice(state: MatchState, rng?: DiceRng): number {
+  const color = getCurrentPlayerColor(state);
+  const chance = getSixProbability(state, color);
+
+  // Never boost after a six earlier in the same turn (including a bonus roll).
+  if (state.consecutiveSixes > 0) return rollRandomDice(rng);
+  if (chance <= 1 / 6) return rollRandomDice(rng);
+  if (chance >= 1) return 6;
+
+  const unit = rng ? clampRandomUnit(rng()) : secureRandomUnit();
+  if (unit < chance) return 6;
+
+  // Conditional 1–5 results remain equally likely.
+  return rng ? Math.floor(clampRandomUnit(rng()) * 5) + 1 : secureRandomInt(5) + 1;
 }
 
 /**
@@ -483,8 +564,10 @@ export function applyDiceRoll(state: MatchState, diceValue: number): MatchState 
   let nextConsecutiveSixes = state.consecutiveSixes;
   if (diceValue === 6) {
     actor.stats.sixesRolled += 1;
+    actor.turnsWithoutSix = 0;
     nextConsecutiveSixes += 1;
   } else {
+    actor.turnsWithoutSix += 1;
     nextConsecutiveSixes = 0;
   }
 
@@ -493,6 +576,7 @@ export function applyDiceRoll(state: MatchState, diceValue: number): MatchState 
     return {
       ...state,
       players: nextPlayers,
+      lastDiceValue: diceValue,
       diceValue,
       consecutiveSixes: nextConsecutiveSixes,
       validMoves: [],
@@ -514,6 +598,7 @@ export function applyDiceRoll(state: MatchState, diceValue: number): MatchState 
     return {
       ...state,
       players: nextPlayers,
+      lastDiceValue: diceValue,
       diceValue,
       consecutiveSixes: nextConsecutiveSixes,
       validMoves: [],
@@ -532,6 +617,7 @@ export function applyDiceRoll(state: MatchState, diceValue: number): MatchState 
   return {
     ...state,
     players: nextPlayers,
+    lastDiceValue: diceValue,
     diceValue,
     consecutiveSixes: nextConsecutiveSixes,
     validMoves,

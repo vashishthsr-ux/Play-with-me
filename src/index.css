@@ -40,51 +40,32 @@
 /* Step-by-step tile hop bounce */
 @keyframes tokenHopBounce {
   0% {
-    transform: translate(-50%, -50%) scale(1);
+    transform: translate3d(0, 0, 0) scale(1);
   }
-  45% {
-    transform: translate(-50%, -66%) scale(1.22);
+  42% {
+    transform: translate3d(0, -7px, 0) scale(1.16);
   }
   100% {
-    transform: translate(-50%, -50%) scale(1);
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 .animate-token-hop {
-  animation: tokenHopBounce 150ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  animation: tokenHopBounce 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-/* 3D Dice cube */
+/* Premium 3D dice cube: rotate from its cumulative resting orientation, never reset. */
 .dice-scene {
-  perspective: 360px;
+  perspective: 420px;
+  perspective-origin: 50% 46%;
 }
 
 .dice-cube {
   position: relative;
   transform-style: preserve-3d;
-  transition: transform 440ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.dice-cube-rolling {
-  animation: diceTumble 420ms linear infinite;
-}
-
-@keyframes diceTumble {
-  0% {
-    transform: rotateX(0deg) rotateY(0deg) rotateZ(0deg) scale(1.06);
-  }
-  25% {
-    transform: rotateX(140deg) rotateY(95deg) rotateZ(45deg) scale(1.1);
-  }
-  50% {
-    transform: rotateX(260deg) rotateY(210deg) rotateZ(90deg) scale(1.05);
-  }
-  75% {
-    transform: rotateX(340deg) rotateY(300deg) rotateZ(135deg) scale(1.1);
-  }
-  100% {
-    transform: rotateX(360deg) rotateY(360deg) rotateZ(180deg) scale(1.06);
-  }
+  transform-origin: 50% 50%;
+  transition: transform 700ms cubic-bezier(0.15, 0.75, 0.3, 1);
+  will-change: transform;
 }
 
 .dice-face {
@@ -99,7 +80,53 @@
   gap: 6%;
   box-shadow:
     inset 0 2px 4px rgba(255, 255, 255, 0.9),
-    inset 0 -3px 6px rgba(15, 23, 42, 0.18);
+    inset 0 -3px 6px rgba(15, 23, 42, 0.18),
+    0 2px 5px rgba(15, 23, 42, 0.16);
+}
+
+@keyframes diceLiftBounce {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  20% {
+    transform: translate3d(0, -6px, 0) scale(1.06);
+  }
+  53% {
+    transform: translate3d(0, -9px, 0) scale(1.08);
+  }
+  84% {
+    transform: translate3d(0, 1px, 0) scale(0.985);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.dice-lift-rolling {
+  animation: diceLiftBounce 700ms cubic-bezier(0.15, 0.75, 0.3, 1) both;
+}
+
+@keyframes diceShadowBounce {
+  0% {
+    transform: translateX(-50%) scaleX(1);
+    opacity: 0.58;
+  }
+  53% {
+    transform: translateX(-50%) scaleX(0.58);
+    opacity: 0.24;
+  }
+  84% {
+    transform: translateX(-50%) scaleX(1.12);
+    opacity: 0.65;
+  }
+  100% {
+    transform: translateX(-50%) scaleX(1);
+    opacity: 0.58;
+  }
+}
+
+.dice-ground-shadow-rolling {
+  animation: diceShadowBounce 700ms cubic-bezier(0.15, 0.75, 0.3, 1) both;
 }
 
 @keyframes captureBurst {
@@ -114,7 +141,7 @@
 }
 
 .animate-capture-burst {
-  animation: captureBurst 450ms ease-out forwards;
+  animation: captureBurst 120ms ease-out forwards;
 }
 
 @keyframes toastSlideIn {

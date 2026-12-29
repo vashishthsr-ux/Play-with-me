@@ -30,7 +30,7 @@ import {
   getAutoMoveOption,
   getCurrentPlayerColor,
   getTokenAnchorCoord,
-  rollRandomDice,
+  rollFairDice,
   tickQuickTimer,
 } from './engine';
 import { LudoBoard, type CaptureBurst } from './LudoBoard';
@@ -167,12 +167,19 @@ export function LudoGame() {
   const { muted, toggleMute } = useSound();
   const [activeConfig, setActiveConfig] = useState<MatchConfig | null>(null);
   const [match, setMatch] = useState<MatchState | null>(null);
+  const matchRef = useRef<MatchState | null>(null);
+  matchRef.current = match;
 
   // Animation states
   const [isRolling, setIsRolling] = useState(false);
+  const [pendingDiceValue, setPendingDiceValue] = useState<number | null>(null);
   const [isAnimatingMove, setIsAnimatingMove] = useState(false);
   const [animatedProgress, setAnimatedProgress] = useState<Record<string, number>>({});
+  const [animatedAnchorByTokenId, setAnimatedAnchorByTokenId] = useState<Record<string, { row: number; col: number }>>({});
+  const [captureReturningTokenIds, setCaptureReturningTokenIds] = useState<string[]>([]);
   const [hoppingTokenId, setHoppingTokenId] = useState<string | null>(null);
+  const [yardExitingTokenId, setYardExitingTokenId] = useState<string | null>(null);
+  const [hopRevision, setHopRevision] = useState(0);
   const [captureBurst, setCaptureBurst] = useState<CaptureBurst | null>(null);
   const [toast, setToast] = useState<{ message: string; tone: 'info' | 'warning' | 'success' } | null>(null);
 
@@ -233,9 +240,14 @@ export function LudoGame() {
     (config: MatchConfig) => {
       clearAllTimeouts();
       setIsRolling(false);
+      setPendingDiceValue(null);
       setIsAnimatingMove(false);
       setAnimatedProgress({});
+      setAnimatedAnchorByTokenId({});
+      setCaptureReturningTokenIds([]);
       setHoppingTokenId(null);
+      setYardExitingTokenId(null);
+      setHopRevision(0);
       setCaptureBurst(null);
       setToast(null);
       setActiveConfig(config);
@@ -276,21 +288,23 @@ export function LudoGame() {
   const executeAnimatedMove = useCallback(
     (move: MoveOption) => {
       setIsAnimatingMove(true);
+      setYardExitingTokenId(move.unlocksFromYard ? move.tokenId : null);
       const steps = move.pathProgress;
-      const stepDelayMs = 135;
+      const stepDelayMs = 150;
 
       steps.forEach((progressStep, idx) => {
         schedule(() => {
           soundManager.playTokenHop(idx);
           setHoppingTokenId(move.tokenId);
+          setHopRevision((revision) => revision + 1);
           setAnimatedProgress((prev) => ({ ...prev, [move.tokenId]: progressStep }));
         }, idx * stepDelayMs);
       });
 
-      const finishDelay = steps.length * stepDelayMs + 70;
+      const finishDelay = Math.max(steps.length * stepDelayMs, stepDelayMs) + 35;
       schedule(() => {
         setHoppingTokenId(null);
-        setAnimatedProgress({});
+        setYardExitingTokenId(null);
 
         if (move.capturesTokenIds.length > 0) {
           soundManager.playCapture();
@@ -302,20 +316,53 @@ export function LudoGame() {
             color: move.color,
           });
           showToast('Captured! +20 pts & Bonus Roll!', 'success', 1400);
-        } else if (move.reachesHome) {
+
+          const currentTokens = matchRef.current?.tokens ?? [];
+          const startAnchors: Record<string, { row: number; col: number }> = {};
+          const yardAnchors: Record<string, { row: number; col: number }> = {};
+          for (const capturedId of move.capturesTokenIds) {
+            const captured = currentTokens.find((token) => token.id === capturedId);
+            if (!captured) continue;
+            startAnchors[capturedId] = dest;
+            yardAnchors[capturedId] = getTokenAnchorCoord(captured.color, captured.slotIndex, -1);
+          }
+
+          // Keep the captured pieces visible at the capture tile, then glide them home.
+          setAnimatedAnchorByTokenId((prev) => ({ ...prev, ...startAnchors }));
+          const captureFlashMs = 120;
+          schedule(() => {
+            setAnimatedAnchorByTokenId((prev) => ({ ...prev, ...yardAnchors }));
+            setCaptureReturningTokenIds(move.capturesTokenIds);
+          }, captureFlashMs);
+
+          schedule(() => {
+            setAnimatedProgress({});
+            setAnimatedAnchorByTokenId({});
+            setCaptureReturningTokenIds([]);
+            setMatch((prev) => {
+              if (!prev) return prev;
+              const next = applyMove(prev, move.tokenId);
+              if (next.phase === 'finished') soundManager.playWinFanfare();
+              return next;
+            });
+            setIsAnimatingMove(false);
+          }, captureFlashMs + 350 + 30);
+          return;
+        }
+
+        if (move.reachesHome) {
           soundManager.playHomeChime();
           showToast('Reached Home! +50 pts & Bonus Roll!', 'success', 1400);
         }
 
+        setAnimatedProgress({});
+        setAnimatedAnchorByTokenId({});
         setMatch((prev) => {
           if (!prev) return prev;
           const next = applyMove(prev, move.tokenId);
-          if (next.phase === 'finished') {
-            soundManager.playWinFanfare();
-          }
+          if (next.phase === 'finished') soundManager.playWinFanfare();
           return next;
         });
-
         setIsAnimatingMove(false);
       }, finishDelay);
     },
@@ -328,10 +375,12 @@ export function LudoGame() {
 
     setIsRolling(true);
     soundManager.playDiceRoll();
-    const rolledValue = rollRandomDice();
+    const rolledValue = rollFairDice(match);
+    setPendingDiceValue(rolledValue);
 
     schedule(() => {
       setIsRolling(false);
+      setPendingDiceValue(null);
       setMatch((prev) => {
         if (!prev || prev.phase !== 'awaiting_roll') return prev;
         const next = applyDiceRoll(prev, rolledValue);
@@ -344,7 +393,7 @@ export function LudoGame() {
         }
         return next;
       });
-    }, 460);
+    }, 710);
   }, [match, isRolling, isAnimatingMove, schedule, showToast]);
 
   // Auto-advance after 1s on 'no_valid_moves' or 'three_sixes_forfeit'
@@ -544,7 +593,11 @@ export function LudoGame() {
           validMoves={match.validMoves}
           interactive={canHumanMove}
           animatedProgressByTokenId={animatedProgress}
+          animatedAnchorByTokenId={animatedAnchorByTokenId}
           hoppingTokenId={hoppingTokenId}
+          yardExitingTokenId={yardExitingTokenId}
+          hopRevision={hopRevision}
+          captureReturningTokenIds={captureReturningTokenIds}
           captureBurst={captureBurst}
           boardSizePx={boardSizePx}
           onSelectToken={handleSelectToken}
@@ -600,7 +653,9 @@ export function LudoGame() {
         </div>
 
         <Dice3D
-          value={match.diceValue}
+          key={match.matchId}
+          value={match.lastDiceValue}
+          rollTargetValue={pendingDiceValue}
           rolling={isRolling}
           canRoll={canHumanRoll}
           accentColor={activeColor}

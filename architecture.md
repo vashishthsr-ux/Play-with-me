@@ -9,12 +9,9 @@
   4. **Modular Hub Shell:** Clean separation between shared platform shell (`src/core/`) and plug-and-play game modules (`src/games/`).
 - **Color Philosophy:** Dark slate (`#0B1120` canvas, `#131C31` panels, `#24324E` subtle borders) absorbs glare and lets the four joyful Ludo primary hues shine like glossy physical game pieces. Yellow badges and tokens pair with deep slate ink (`#0F172A`) for crisp accessibility.
 - **Layout Paradigm:** Hub views use an asymmetric featured-hero + modular game-shelf layout; the Ludo play screen uses a locked `100dvh` flex column with proportional board sizing (`min(100vw - 16px, availableHeight)`).
-- **Signature Elements:**
-  - Four-quadrant tactile die mark for **Play With Me**
-  - Glossy dome tokens with inner specular highlights and pulsing emerald/white legal-move halos
-  - 3D CSS-transformed tactile cube dice with crisp pips and roll tumble physics
+- **Signature Elements:** Four-quadrant tactile die mark for **Play With Me**; glossy dome tokens with inner specular highlights and pulsing legal-move halos; a six-face CSS `preserve-3d` cube with crisp pips, opposite faces summing to seven, and tactile roll physics.
 - **Interaction Philosophy:** Instant response on tap, generous touch targets, automatic turn skip when stuck, and optional smooth auto-move when only one distinct move is legal.
-- **Animation:** Step-by-step tile hop transitions (~135ms per tile with slight arc scale bounce), 480ms 3D dice tumble, capture burst ring, and lightweight canvas confetti celebration on win.
+- **Animation:** Token hops occur tile-by-tile at ~150ms each, driven by absolute overlay positions and GPU-accelerated `translate3d` transitions with a slight vertical/scale arc. A captured piece briefly pops at its destination and glides to its yard slot in ~350ms. The die adds ≥720° to each cumulative rotation axis and lands on its resolved face over ~700ms with a decelerating curve, subtle lift, and reactive shadow; no angle reset or visual snap.
 - **Typography System:** `Plus Jakarta Sans` for friendly geometric headings and UI controls; `JetBrains Mono` with `tabular-nums` for countdown timer, scores, and dice stats.
 - **Brand Essence:** Instant, zero-friction tabletop games you can play solo or pass around in seconds — *Playful, Crisp, Tactile*.
 - **Brand Voice:** Warm, energetic, and concise. Examples: *"Roll the dice. Rule the board."* / *"Tap any glowing piece to hop."*
@@ -27,6 +24,8 @@
 - **Cloudflare Pages Native SPA Routing:** No `public/_redirects`, no `404.html` in `public/` or `dist/`.
 - **Environment Config:** `src/core/config.ts` exports `SITE_URL = import.meta.env.VITE_SITE_URL || (typeof window !== 'undefined' ? window.location.origin : '')`.
 - **Serializable Match State:** `MatchState` in `src/games/ludo/types.ts` uses exclusively JSON primitives, plain arrays, and plain objects (timestamps as epoch milliseconds `number`, no `Date`, `Map`, `Set`, or classes) so it drops directly into Firebase Realtime Database in Phase 3.
+- **Persistent Dice Face:** `lastDiceValue` is numeric, starts at `1`, updates on every roll, and is never cleared when turns advance. `diceValue` may remain nullable as transient move state. `Dice3D` tracks cumulative numeric X/Y orientation locally and animates from its current face to the next outcome.
+- **Fair Dice:** Pure engine functions derive the current player's six probability from board state and their numeric `turnsWithoutSix` counter. Base sampling uses rejection-sampled `crypto.getRandomValues` to avoid modulo bias, with a safe fallback. The same math applies to all players, and tests inject an RNG.
 
 ## 3. Ludo 15x15 Board Coordinate Geometry
 - Standard 15×15 grid (`row: 0..14`, `col: 0..14`):
@@ -47,20 +46,7 @@
   - `38..43`: `(14,6),(13,6),(12,6),(11,6),(10,6),(9,6)` (Blue start at `39` = `(13,6)`)
   - `44..49`: `(8,5),(8,4),(8,3),(8,2),(8,1),(8,0)`
   - `50`: `(7,0)`
-  - `51`: `(6,0)` (Red's home-column turn tile is `50` = `(7,0)`! Let's verify steps!)
-- **Exact Token Progress Model (`progress: -1 | 0..56`):**
-  - `-1`: In Home Yard
-  - `0`: On color's own starting square (`startIndex` = Red `0`, Green `13`, Yellow `26`, Blue `39`)
-  - `0..50`: On the 52-tile outer loop at global index `(startIndex + progress) % 52`. Notice at `progress = 50`:
-    - Red is at `(0 + 50) % 52 = 50` = `(7, 0)` — right at the entrance to Red's home column `(7, 1)`!
-    - Green is at `(13 + 50) % 52 = 11` = `(0, 7)` — right at the entrance to Green's home column `(1, 7)`!
-    - Yellow is at `(26 + 50) % 52 = 24` = `(7, 14)` — right at the entrance to Yellow's home column `(7, 13)`!
-    - Blue is at `(39 + 50) % 52 = 37` = `(14, 7)` — right at the entrance to Blue's home column `(13, 7)`!
-  - `51..55`: The 5 colored Home Column squares (safe, private to that color).
-  - `56`: Center Home triangle (finished!). Exact roll required (`progress + dice === 56`).
-- **8 Safe Global Indices on Outer Track:**
-  - 4 Colored Start Squares: `0` `(6,1)`, `13` `(1,8)`, `26` `(8,13)`, `39` `(13,6)`
-  - 4 Star Safe Squares (8 steps ahead of each start, classic Ludo layout): `8` `(2,6)`, `21` `(6,12)`, `34` `(12,8)`, `47` `(8,2)`
-  - Total = 8 safe squares on the 52-tile loop!
-- **2-Player Opposite Corners:**
-  - Red (`0`) pairs with Yellow (`26`), Green (`13`) pairs with Blue (`39`).
+  - `51`: `(6,0)`.
+- **Exact Token Progress Model (`progress: -1 | 0..56`):** `-1` = in Home Yard; `0..50` = outer track at `(startIndex + progress) % 52`; `51..55` = the player's 5-tile Home Column; `56` = central Home triangle. Entering the triangle requires an exact roll.
+- **8 Safe Global Indices on Outer Track:** 4 colored start squares `0,13,26,39`, plus 4 star squares `8,21,34,47`.
+- **2-Player Opposite Corners:** Red (`0`) pairs with Yellow (`26`), Green (`13`) pairs with Blue (`39`).

@@ -45,6 +45,8 @@ export interface PlayerState {
   name: string;
   avatarId: string;
   isBot: boolean;
+  /** Consecutive non-six rolls; resets immediately when this player rolls a 6. */
+  turnsWithoutSix: number;
   stats: PlayerStats;
 }
 
@@ -115,6 +117,8 @@ export interface MatchState {
   turnOrder: PlayerColor[];
   currentTurnIndex: number;
   phase: MatchPhase;
+  /** Persistent resting face: initializes to 1 and is never cleared between turns. */
+  lastDiceValue: number;
   diceValue: number | null;
   consecutiveSixes: number;
   validMoves: MoveOption[];

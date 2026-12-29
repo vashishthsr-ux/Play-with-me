@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import {
   getTokenAnchorCoord,
   HOME_COLUMN_COORDS,
@@ -7,7 +7,7 @@ import {
   SAFE_START_INDICES,
   YARD_SLOT_ANCHORS,
 } from './engine';
-import type { MoveOption, PlayerColor, TokenState } from './types';
+import type { BoardCoord, MoveOption, PlayerColor, TokenState } from './types';
 
 const PALETTE: Record<
   PlayerColor,
@@ -118,7 +118,11 @@ export function LudoBoard({
   validMoves,
   interactive,
   animatedProgressByTokenId,
+  animatedAnchorByTokenId,
   hoppingTokenId,
+  yardExitingTokenId,
+  hopRevision,
+  captureReturningTokenIds,
   captureBurst,
   boardSizePx,
   onSelectToken,
@@ -128,11 +132,33 @@ export function LudoBoard({
   validMoves: readonly MoveOption[];
   interactive: boolean;
   animatedProgressByTokenId: Record<string, number>;
+  animatedAnchorByTokenId: Record<string, BoardCoord>;
   hoppingTokenId: string | null;
+  yardExitingTokenId: string | null;
+  hopRevision: number;
+  captureReturningTokenIds: string[];
   captureBurst: CaptureBurst | null;
   boardSizePx: number;
   onSelectToken: (tokenId: string) => void;
 }) {
+  const tokenBodyRefs = useRef<Record<string, HTMLSpanElement | null>>({});
+
+  useEffect(() => {
+    if (!hoppingTokenId || hopRevision === 0) return;
+    const body = tokenBodyRefs.current[hoppingTokenId];
+    if (!body) return;
+    const hopHeight = yardExitingTokenId === hoppingTokenId ? 26 : 7;
+    const animation = body.animate(
+      [
+        { transform: 'translate3d(0, 0, 0) scale(1)' },
+        { transform: `translate3d(0, -${hopHeight}px, 0) scale(1.16)`, offset: 0.42 },
+        { transform: 'translate3d(0, 0, 0) scale(1)' },
+      ],
+      { duration: 150, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+    );
+    return () => animation.cancel();
+  }, [hoppingTokenId, hopRevision, yardExitingTokenId]);
+
   const validTokenIds = useMemo(() => {
     const map: Record<string, boolean> = {};
     for (const m of validMoves) {
@@ -148,12 +174,11 @@ export function LudoBoard({
         animatedProgressByTokenId[token.id] !== undefined
           ? animatedProgressByTokenId[token.id]
           : token.progress;
-      const anchor = getTokenAnchorCoord(token.color, token.slotIndex, progress);
-      // Group key: yard tokens are never grouped with each other; track & home tokens group by anchor
-      const groupKey =
-        progress === -1
-          ? `yard-${token.id}`
-          : `${anchor.row.toFixed(2)}-${anchor.col.toFixed(2)}`;
+      const anchor =
+        animatedAnchorByTokenId[token.id] ??
+        getTokenAnchorCoord(token.color, token.slotIndex, progress);
+      // All pieces sharing a destination use a common group key; distinct Yard slots have distinct anchors.
+      const groupKey = `${anchor.row.toFixed(2)}-${anchor.col.toFixed(2)}`;
       return { token, progress, anchor, groupKey };
     });
 
@@ -176,14 +201,23 @@ export function LudoBoard({
       const { dx, dy, scale } = getStackOffset(idx, sortedGroup.length);
       return {
         ...item,
-        renderRow: item.anchor.row + dy,
-        renderCol: item.anchor.col + dx,
+        dx,
+        dy,
         scale,
         isMovable: Boolean(validTokenIds[item.token.id]) && interactive,
         isHopping: hoppingTokenId === item.token.id,
+        isCaptureReturning: captureReturningTokenIds.includes(item.token.id),
       };
     });
-  }, [tokens, animatedProgressByTokenId, validTokenIds, interactive, hoppingTokenId]);
+  }, [
+    tokens,
+    animatedProgressByTokenId,
+    animatedAnchorByTokenId,
+    validTokenIds,
+    interactive,
+    hoppingTokenId,
+    captureReturningTokenIds,
+  ]);
 
   const startColorByIndex: Record<number, PlayerColor> = {
     0: 'red',
@@ -198,6 +232,8 @@ export function LudoBoard({
     yellow: 180,
     blue: 270,
   };
+
+  const cellSizePx = Math.max(1, (boardSizePx - 4) / 15);
 
   return (
     <div
@@ -395,9 +431,9 @@ export function LudoBoard({
       )}
 
       {/* Interactive Animated Tokens Layer */}
-      {positionedTokens.map(({ token, renderRow, renderCol, scale, isMovable, isHopping }) => {
+      {positionedTokens.map(({ token, anchor, dx, dy, scale, isMovable, isHopping, isCaptureReturning }) => {
         const pal = PALETTE[token.color];
-        const tokenPx = Math.max(16, Math.round((boardSizePx / 15) * 0.84 * scale));
+        const tokenPx = Math.max(16, Math.round((boardSizePx / 15) * 0.84));
 
         return (
           <button
@@ -409,17 +445,27 @@ export function LudoBoard({
             }}
             aria-label={`${token.color} token ${token.slotIndex + 1}${isMovable ? ' — tap to move' : ''}`}
             style={{
-              left: `${(renderCol / 15) * 100}%`,
-              top: `${(renderRow / 15) * 100}%`,
+              left: 0,
+              top: 0,
+              transform: `translate3d(${anchor.col * cellSizePx}px, ${anchor.row * cellSizePx}px, 0) translate(-50%, -50%)`,
               width: `${tokenPx}px`,
               height: `${tokenPx}px`,
               zIndex: isHopping ? 40 : isMovable ? 30 : 20,
-              transition: 'left 135ms cubic-bezier(0.22, 1, 0.36, 1), top 135ms cubic-bezier(0.22, 1, 0.36, 1)',
+              transition: `transform ${isCaptureReturning ? 350 : 150}ms ${
+                isCaptureReturning ? 'cubic-bezier(0.4, 0, 0.2, 1)' : 'cubic-bezier(0.22, 1, 0.36, 1)'
+              }`,
             }}
-            className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-full flex items-center justify-center focus:outline-none ${
-              isHopping ? 'animate-token-hop' : ''
-            } ${isMovable ? 'cursor-pointer hover:scale-115 active:scale-95' : 'cursor-default'}`}
+            className={`absolute rounded-full flex items-center justify-center focus:outline-none ${
+              isMovable ? 'cursor-pointer' : 'cursor-default'
+            }`}
           >
+            <span
+              className="relative flex h-full w-full items-center justify-center"
+              style={{
+                transform: `translate3d(${dx * cellSizePx}px, ${dy * cellSizePx}px, 0) scale(${scale})`,
+                transition: 'transform 150ms cubic-bezier(0.22, 1, 0.36, 1)',
+              }}
+            >
             {/* Glowing Legal-Move Pulse Ring */}
             {isMovable && (
               <>
@@ -434,14 +480,18 @@ export function LudoBoard({
 
             {/* Glossy Tactile Dome Piece */}
             <span
+              ref={(node) => {
+                tokenBodyRefs.current[token.id] = node;
+              }}
               style={{
                 background: pal.tokenGrad,
                 boxShadow:
                   '0 3px 6px rgba(15,23,42,0.55), inset 0 2px 3px rgba(255,255,255,0.65), inset 0 -2px 4px rgba(15,23,42,0.35)',
               }}
-              className="relative flex h-full w-full items-center justify-center rounded-full border-2 border-white"
+              className="relative flex h-full w-full items-center justify-center rounded-full border-2 border-white transition-transform duration-150 hover:scale-110 active:scale-95"
             >
               <span className="h-[40%] w-[40%] rounded-full bg-white/85 shadow-inner" />
+            </span>
             </span>
           </button>
         );
