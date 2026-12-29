@@ -1,0 +1,9 @@
+{
+  "routes": [
+    { "path": "/", "title": "Play With Me — Game Hub" },
+    { "path": "/games/ludo", "title": "Ludo — Play With Me" },
+    { "path": "/how-to-play-ludo", "title": "How to Play Ludo — Play With Me" },
+    { "path": "/privacy", "title": "Privacy Policy — Play With Me" },
+    { "path": "/terms", "title": "Terms of Service — Play With Me" }
+  ]
+}
