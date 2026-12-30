@@ -19,13 +19,21 @@
 - **Signature Brand Color:** Electric Amber (`#F59E0B`) for primary hub accents and victory highlights.
 
 ## 2. Technical Architecture
-- **Frontend-Only SPA:** React 19 + TypeScript 5 + Vite 6 + Tailwind CSS v4 (`@tailwindcss/vite`) + `react-router-dom` v7 + `lucide-react` + `vitest`.
-- **No Backend / No Server / No Database:** Zero server files, zero API proxies. Static output goes directly to `dist/` via `npm run build`.
+- **Frontend-Only SPA:** React 19 + TypeScript 5 + Vite 6 + Tailwind CSS v4 (`@tailwindcss/vite`) + `react-router-dom` v7 + `lucide-react` + modular `firebase` (`firebase/app`, `firebase/auth`, `firebase/database`) + `vitest`.
+- **No Manus Backend / No Server Code:** Zero server files, zero API proxies. Static output goes directly to `dist/` via `npm run build`. Optional online play connects directly from the client to Firebase Realtime Database using `VITE_FIREBASE_*` environment variables.
 - **Cloudflare Pages Native SPA Routing:** No `public/_redirects`, no `404.html` in `public/` or `dist/`.
+- **Ludo Routes:** Both `/games/ludo` and `/ludo` render `LudoGame` so short invite links (`${SITE_URL}/ludo?room=482910`) open directly into the room join flow.
 - **Environment Config:** `src/core/config.ts` exports `SITE_URL = import.meta.env.VITE_SITE_URL || (typeof window !== 'undefined' ? window.location.origin : '')`.
 - **Serializable Match State:** `MatchState` in `src/games/ludo/types.ts` uses exclusively JSON primitives, plain arrays, and plain objects (timestamps as epoch milliseconds `number`, no `Date`, `Map`, `Set`, or classes) so it drops directly into Firebase Realtime Database in Phase 3.
 - **Persistent Dice Face:** `lastDiceValue` is numeric, starts at `1`, updates on every roll, and is never cleared when turns advance. `diceValue` may remain nullable as transient move state. `Dice3D` tracks cumulative numeric X/Y orientation locally and animates from its current face to the next outcome.
 - **Fair Dice:** Pure engine functions derive the current player's six probability from board state and their numeric `turnsWithoutSix` counter. Base sampling uses rejection-sampled `crypto.getRandomValues` to avoid modulo bias, with a safe fallback. The same math applies to all players, and tests inject an RNG.
+- **Reusable Multiplayer Layer (`src/core/multiplayer/`):**
+  - `firebase.ts`: Lazy Firebase initialization from `VITE_FIREBASE_*`, `.info/serverTimeOffset` listener, and `serverNow()`.
+  - `auth.ts`: Deduplicated `signInAnonymously()`.
+  - `roomService.ts`: `/rooms/{roomCode}` creation, idempotent transactional join, presence with clean `onDisconnect().cancel()` teardown, `hostUid` failover transaction, monotonic `actionSeq` broadcast, reactions, rematch, `sessionStorage` reconnect, and 60s/last-human cleanup.
+  - `matchmakingService.ts`: `/matchmaking/{gameId}/{bucketKey}/{roomCode}` transactional search/join/create and opportunistic >30m stale-room cleanup.
+  - `normalizer.ts`: Pure RTDB snapshot normalization restoring omitted `null` fields and empty arrays in `MatchState`, plus testable host-failover and cleanup helpers.
+  - `firebase.database.rules.json`: Production RTDB rules blocking root `/rooms` and `/matchmaking` reads/writes while enforcing member-scoped room writes.
 
 ## 3. Ludo 15x15 Board Coordinate Geometry
 - Standard 15×15 grid (`row: 0..14`, `col: 0..14`):

@@ -158,3 +158,26 @@
 .animate-toast-in {
   animation: toastSlideIn 200ms ease-out forwards;
 }
+
+@keyframes reactionPopFloat {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.5);
+  }
+  18% {
+    opacity: 1;
+    transform: translate3d(0, -2px, 0) scale(1.12);
+  }
+  78% {
+    opacity: 1;
+    transform: translate3d(0, -8px, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -16px, 0) scale(0.9);
+  }
+}
+
+.animate-reaction-pop {
+  animation: reactionPopFloat 2.4s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}

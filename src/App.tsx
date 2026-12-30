@@ -15,6 +15,7 @@ export function App() {
           <Routes>
             <Route path="/" element={<HubHome />} />
             <Route path="/games/ludo" element={<LudoGame />} />
+            <Route path="/ludo" element={<LudoGame />} />
             <Route path="/how-to-play-ludo" element={<HowToPlayLudo />} />
             <Route path="/privacy" element={<PrivacyPolicy />} />
             <Route path="/terms" element={<Terms />} />

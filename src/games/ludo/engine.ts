@@ -1,9 +1,12 @@
 import type {
   BoardCoord,
+  LudoMode,
+  LudoSpeed,
   MatchConfig,
   MatchResult,
   MatchState,
   MoveOption,
+  OnlineSeatInput,
   PlayerColor,
   PlayerState,
   TokenState,
@@ -390,6 +393,95 @@ export function createMatchState(config: MatchConfig, nowMs: number = Date.now()
     },
     result: null,
   };
+}
+
+/**
+ * Initializes a plain JSON-serializable MatchState from an online room's seat list
+ * (supporting any mix of human players and AI bots, using opposite corners for 2P).
+ */
+export function createOnlineMatchState(
+  params: {
+    mode: Extract<LudoMode, 'private_room' | 'online_match'>;
+    speed: LudoSpeed;
+    seats: readonly OnlineSeatInput[];
+    matchId?: string;
+  },
+  nowMs: number = Date.now()
+): MatchState {
+  const tokensPerPlayer: 2 | 4 = params.speed === 'quick_5m' ? 2 : 4;
+  const players: Record<PlayerColor, PlayerState | null> = {
+    red: null,
+    green: null,
+    yellow: null,
+    blue: null,
+  };
+  const turnOrder: PlayerColor[] = [];
+  const tokens: TokenState[] = [];
+
+  params.seats.forEach((seat, idx) => {
+    if (players[seat.color]) return;
+    turnOrder.push(seat.color);
+    players[seat.color] = {
+      color: seat.color,
+      name: seat.name.trim() || `Player ${idx + 1}`,
+      avatarId: seat.avatarId || DEFAULT_BOT_AVATARS[idx % DEFAULT_BOT_AVATARS.length],
+      isBot: seat.isBot,
+      turnsWithoutSix: 0,
+      stats: {
+        captures: 0,
+        sixesRolled: 0,
+        tilesMoved: 0,
+        tokensHome: 0,
+        score: 0,
+      },
+    };
+
+    for (let slot = 0; slot < tokensPerPlayer; slot++) {
+      tokens.push({
+        id: `${seat.color}-${slot}`,
+        color: seat.color,
+        slotIndex: slot,
+        progress: -1,
+      });
+    }
+  });
+
+  const firstColor = turnOrder[0] ?? 'red';
+  const firstPlayer = players[firstColor]!;
+
+  return {
+    matchId: params.matchId ?? `ludo-${nowMs}-${Math.floor(Math.random() * 10000)}`,
+    mode: params.mode,
+    speed: params.speed,
+    tokensPerPlayer,
+    turnOrder,
+    currentTurnIndex: 0,
+    phase: 'awaiting_roll',
+    lastDiceValue: 1,
+    diceValue: null,
+    consecutiveSixes: 0,
+    validMoves: [],
+    players,
+    tokens,
+    remainingSeconds: params.speed === 'quick_5m' ? QUICK_MODE_DURATION_SECONDS : null,
+    startedAtMs: nowMs,
+    turnNumber: 1,
+    lastEvent: {
+      type: 'match_started',
+      actorColor: firstColor,
+      diceValue: null,
+      tokenId: null,
+      capturedTokenIds: [],
+      message: `${firstPlayer.name}'s turn — roll the dice!`,
+    },
+    result: null,
+  };
+}
+
+/** Computes Quick 5-Minute remaining seconds from a shared server clock timestamp. */
+export function computeQuickRemainingSeconds(startedAtMs: number, nowMs: number): number {
+  const elapsedSeconds = Math.max(0, Math.floor((nowMs - startedAtMs) / 1000));
+  return Math.max(0, QUICK_MODE_DURATION_SECONDS - elapsedSeconds);
 }
 
 /** Computes all legal moves for a color given a dice roll (1..6). Pure & deterministic. */

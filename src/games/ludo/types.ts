@@ -1,6 +1,6 @@
 export type PlayerColor = 'red' | 'green' | 'yellow' | 'blue';
 
-export type LudoMode = 'vs_bots' | 'pass_and_play';
+export type LudoMode = 'vs_bots' | 'pass_and_play' | 'private_room' | 'online_match';
 
 export type LudoSpeed = 'classic' | 'quick_5m';
 
@@ -103,6 +103,13 @@ export interface MatchConfig {
   localPlayerNames?: string[];
   /** Optional custom bot names for vs_bots mode */
   botNames?: string[];
+}
+
+export interface OnlineSeatInput {
+  color: PlayerColor;
+  name: string;
+  avatarId: string;
+  isBot: boolean;
 }
 
 /**

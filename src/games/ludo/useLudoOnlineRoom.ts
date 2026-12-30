@@ -1,0 +1,777 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  attemptHostFailover,
+  bindRoomPresence,
+  clearActiveRoomSession,
+  createRoom,
+  deleteRoomSafely,
+  DISCONNECT_AUTOPLAY_MS,
+  ensureAnonymousAuth,
+  findOrCreateMatchmakingRoom,
+  findSeatByUid,
+  FINISHED_ROOM_CLEANUP_MS,
+  getOrderedSeats,
+  isFirebaseConfigured,
+  isValidRoomCode,
+  joinRoom,
+  kickLobbySeat,
+  leaveRoom,
+  loadActiveRoomSession,
+  normalizeLudoMatchState,
+  publishRoomAction,
+  rematchPrivateRoom,
+  selectNextHostUid,
+  sendRoomReaction,
+  serverNow,
+  startRoomMatch,
+  subscribeToRoom,
+  updateLobbySeatProfile,
+  updateRoomFillWithBots,
+  type PlayerProfileInput,
+  type ReactionEmoji,
+  type RoomRecord,
+  type RoomSeat,
+} from '@/core/multiplayer';
+import { chooseBotMove, getBotThinkDelayMs, pickBotNames } from './botAI';
+import {
+  advanceTurnAfterSkip,
+  applyDiceRoll,
+  applyMove,
+  computeQuickRemainingSeconds,
+  createOnlineMatchState,
+  getColorsForMatch,
+  getCurrentPlayerColor,
+  resolveTimeExpired,
+  rollFairDice,
+} from './engine';
+import type { LudoSpeed, MatchState, OnlineSeatInput, PlayerColor } from './types';
+
+const LUDO_GAME_ID = 'ludo';
+const BOT_AVATARS = ['fox', 'comet', 'knight', 'gem', 'bolt', 'star', 'dice'] as const;
+
+function getLudoSeatColors(maxPlayers: 2 | 3 | 4): readonly PlayerColor[] {
+  return getColorsForMatch(maxPlayers, 'red');
+}
+
+function buildFinalSeatsForStart(
+  room: RoomRecord<MatchState>,
+  forceBackfillBots: boolean
+): { seatsMap: Record<string, RoomSeat>; engineSeats: OnlineSeatInput[] } {
+  const ordered = getOrderedSeats(room.seats);
+  const humanSeats = ordered.filter((seat) => !seat.isBot && Boolean(seat.uid));
+  const shouldBackfill = forceBackfillBots || room.fillWithBots;
+  const now = serverNow();
+
+  if (!shouldBackfill) {
+    // Only seated humans play; if 2 humans play in a 3P/4P room without bots, place them opposite (Red & Yellow).
+    const count = Math.max(2, Math.min(4, humanSeats.length)) as 2 | 3 | 4;
+    const colors = getLudoSeatColors(count);
+    const seatsMap: Record<string, RoomSeat> = {};
+    const engineSeats: OnlineSeatInput[] = [];
+
+    humanSeats.forEach((seat, idx) => {
+      const color = colors[idx] ?? 'red';
+      const updated: RoomSeat = { ...seat, seatIndex: idx, color };
+      seatsMap[String(idx)] = updated;
+      engineSeats.push({
+        color,
+        name: updated.name,
+        avatarId: updated.avatarId,
+        isBot: false,
+      });
+    });
+    return { seatsMap, engineSeats };
+  }
+
+  // Fill every empty slot up to maxPlayers with realistic bots
+  const colors = getLudoSeatColors(room.maxPlayers);
+  const existingNames = new Set(humanSeats.map((s) => s.name.trim().toLowerCase()));
+  const openCount = room.maxPlayers - humanSeats.length;
+  const botNames = pickBotNames(openCount + 4).filter((n) => !existingNames.has(n.toLowerCase()));
+  let botIdx = 0;
+
+  const seatsMap: Record<string, RoomSeat> = {};
+  const engineSeats: OnlineSeatInput[] = [];
+
+  for (let idx = 0; idx < room.maxPlayers; idx++) {
+    const color = colors[idx] ?? 'red';
+    const existing = room.seats[String(idx)];
+    if (existing && !existing.isBot && existing.uid) {
+      const seat: RoomSeat = { ...existing, seatIndex: idx, color };
+      seatsMap[String(idx)] = seat;
+      engineSeats.push({
+        color,
+        name: seat.name,
+        avatarId: seat.avatarId,
+        isBot: false,
+      });
+    } else {
+      const botName = botNames[botIdx] ?? `Bot ${botIdx + 1}`;
+      const avatarId = BOT_AVATARS[botIdx % BOT_AVATARS.length];
+      botIdx += 1;
+      const botSeat: RoomSeat = {
+        seatIndex: idx,
+        color,
+        uid: null,
+        name: botName,
+        avatarId,
+        isBot: true,
+        connected: true,
+        joinedAtMs: now,
+        lastSeenMs: now,
+        disconnectedAtMs: null,
+      };
+      seatsMap[String(idx)] = botSeat;
+      engineSeats.push({
+        color,
+        name: botName,
+        avatarId,
+        isBot: true,
+      });
+    }
+  }
+
+  return { seatsMap, engineSeats };
+}
+
+export interface UseLudoOnlineRoomResult {
+  room: RoomRecord<MatchState> | null;
+  myUid: string | null;
+  mySeatIndex: number | null;
+  myColor: PlayerColor | null;
+  isHost: boolean;
+  isConnected: boolean;
+  busy: boolean;
+  starting: boolean;
+  error: string | null;
+  clearError: () => void;
+  createPrivateRoom: (params: { maxPlayers: 2 | 3 | 4; speed: LudoSpeed }) => Promise<void>;
+  joinPrivateRoom: (roomCode: string) => Promise<void>;
+  startOnlineMatchmaking: (params: { maxPlayers: 2 | 4; speed: LudoSpeed }) => Promise<void>;
+  leaveActiveRoom: () => Promise<void>;
+  updateMyNickname: (nextName: string) => Promise<void>;
+  toggleFillWithBots: (next: boolean) => Promise<void>;
+  kickPlayerSeat: (seatIndex: number) => Promise<void>;
+  startPrivateMatchNow: () => Promise<void>;
+  submitHumanRoll: () => Promise<void>;
+  submitHumanMove: (tokenId: string) => Promise<void>;
+  sendReaction: (emoji: ReactionEmoji) => Promise<void>;
+  triggerPrivateRematch: () => Promise<void>;
+}
+
+export function useLudoOnlineRoom({
+  profile,
+  urlRoomCode,
+  onClearUrlRoomParam,
+  onNotice,
+}: {
+  profile: PlayerProfileInput;
+  urlRoomCode: string | null;
+  onClearUrlRoomParam: () => void;
+  onNotice: (message: string, tone?: 'info' | 'warning' | 'success') => void;
+}): UseLudoOnlineRoomResult {
+  const [roomCode, setRoomCode] = useState<string | null>(null);
+  const [room, setRoom] = useState<RoomRecord<MatchState> | null>(null);
+  const [myUid, setMyUid] = useState<string | null>(null);
+  const [mySeatIndex, setMySeatIndex] = useState<number | null>(null);
+  const [isConnected, setIsConnected] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const profileRef = useRef(profile);
+  profileRef.current = profile;
+
+  const roomRef = useRef(room);
+  roomRef.current = room;
+
+  const autoJoinAttemptedRef = useRef<string | null>(null);
+  const hostActionLockRef = useRef<number>(-1);
+
+  const clearError = useCallback(() => setError(null), []);
+
+  const resetLocalRoomState = useCallback(() => {
+    setRoomCode(null);
+    setRoom(null);
+    setMySeatIndex(null);
+    setStarting(false);
+    hostActionLockRef.current = -1;
+  }, []);
+
+  const joinPrivateRoom = useCallback(
+    async (rawCode: string) => {
+      if (!isFirebaseConfigured()) {
+        setError('Firebase environment variables are not configured.');
+        return;
+      }
+      setBusy(true);
+      setError(null);
+      try {
+        const uid = await ensureAnonymousAuth();
+        setMyUid(uid);
+        const joined = await joinRoom<MatchState>(
+          {
+            roomCode: rawCode,
+            expectedGameId: LUDO_GAME_ID,
+            uid,
+            profile: profileRef.current,
+            getSeatColors: getLudoSeatColors,
+          },
+          normalizeLudoMatchState
+        );
+        setRoomCode(joined.room.roomCode);
+        setRoom(joined.room);
+        setMySeatIndex(joined.seatIndex);
+        if (joined.rejoined) {
+          onNotice(`Reconnected to room ${joined.room.roomCode}`, 'success');
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not join room.';
+        setError(msg);
+        clearActiveRoomSession();
+      } finally {
+        setBusy(false);
+      }
+    },
+    [onNotice]
+  );
+
+  const createPrivateRoom = useCallback(
+    async (params: { maxPlayers: 2 | 3 | 4; speed: LudoSpeed }) => {
+      if (!isFirebaseConfigured()) {
+        setError('Firebase environment variables are not configured.');
+        return;
+      }
+      setBusy(true);
+      setError(null);
+      try {
+        const uid = await ensureAnonymousAuth();
+        setMyUid(uid);
+        const created = await createRoom<MatchState>(
+          {
+            gameId: LUDO_GAME_ID,
+            visibility: 'private',
+            maxPlayers: params.maxPlayers,
+            speed: params.speed,
+            hostUid: uid,
+            profile: profileRef.current,
+            seatColors: getLudoSeatColors(params.maxPlayers),
+            fillWithBots: true,
+          },
+          normalizeLudoMatchState
+        );
+        setRoomCode(created.room.roomCode);
+        setRoom(created.room);
+        setMySeatIndex(created.seatIndex);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not create private room.');
+      } finally {
+        setBusy(false);
+      }
+    },
+    []
+  );
+
+  const startOnlineMatchmaking = useCallback(
+    async (params: { maxPlayers: 2 | 4; speed: LudoSpeed }) => {
+      if (!isFirebaseConfigured()) {
+        setError('Firebase environment variables are not configured.');
+        return;
+      }
+      setBusy(true);
+      setError(null);
+      try {
+        const uid = await ensureAnonymousAuth();
+        setMyUid(uid);
+        const matched = await findOrCreateMatchmakingRoom<MatchState>(
+          {
+            gameId: LUDO_GAME_ID,
+            speed: params.speed,
+            maxPlayers: params.maxPlayers,
+            uid,
+            profile: profileRef.current,
+            getSeatColors: getLudoSeatColors,
+          },
+          normalizeLudoMatchState
+        );
+        setRoomCode(matched.room.roomCode);
+        setRoom(matched.room);
+        setMySeatIndex(matched.seatIndex);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not start matchmaking.');
+      } finally {
+        setBusy(false);
+      }
+    },
+    []
+  );
+
+  const leaveActiveRoom = useCallback(async () => {
+    const activeCode = roomCode;
+    const uid = myUid;
+    onClearUrlRoomParam();
+    resetLocalRoomState();
+    if (activeCode && uid && isFirebaseConfigured()) {
+      await leaveRoom(activeCode, uid).catch(() => {
+        // Ignore leave race
+      });
+    } else {
+      clearActiveRoomSession();
+    }
+  }, [roomCode, myUid, onClearUrlRoomParam, resetLocalRoomState]);
+
+  // Auto-join from ?room=XXXXXX invite link OR reconnect from sessionStorage on page refresh
+  useEffect(() => {
+    if (!isFirebaseConfigured() || roomCode) return;
+
+    if (urlRoomCode && isValidRoomCode(urlRoomCode)) {
+      const key = `url:${urlRoomCode}`;
+      if (autoJoinAttemptedRef.current === key) return;
+      autoJoinAttemptedRef.current = key;
+      void joinPrivateRoom(urlRoomCode);
+      return;
+    }
+
+    const stored = loadActiveRoomSession(LUDO_GAME_ID);
+    if (stored) {
+      const key = `session:${stored.roomCode}`;
+      if (autoJoinAttemptedRef.current === key) return;
+      autoJoinAttemptedRef.current = key;
+      void joinPrivateRoom(stored.roomCode);
+    }
+  }, [urlRoomCode, roomCode, joinPrivateRoom]);
+
+  // Live RTDB room subscription
+  useEffect(() => {
+    if (!roomCode || !isFirebaseConfigured()) return;
+
+    const unsubscribe = subscribeToRoom<MatchState>(
+      roomCode,
+      (nextRoom) => {
+        if (!nextRoom) {
+          clearActiveRoomSession();
+          onNotice('Room closed.', 'info');
+          onClearUrlRoomParam();
+          resetLocalRoomState();
+          return;
+        }
+
+        // Check if I was kicked while waiting
+        if (myUid && !findSeatByUid(nextRoom.seats, myUid)) {
+          clearActiveRoomSession();
+          onNotice('You were removed from the room.', 'warning');
+          onClearUrlRoomParam();
+          resetLocalRoomState();
+          return;
+        }
+
+        if (myUid) {
+          const seat = findSeatByUid(nextRoom.seats, myUid);
+          if (seat && seat.seatIndex !== mySeatIndex) {
+            setMySeatIndex(seat.seatIndex);
+          }
+        }
+
+        setRoom(nextRoom);
+      },
+      normalizeLudoMatchState,
+      () => {
+        setError('Connection lost while syncing room.');
+      }
+    );
+
+    return () => unsubscribe();
+  }, [roomCode, myUid, mySeatIndex, onNotice, onClearUrlRoomParam, resetLocalRoomState]);
+
+  // Presence binding (.info/connected + onDisconnect)
+  useEffect(() => {
+    if (!roomCode || mySeatIndex === null || !isFirebaseConfigured()) return;
+    return bindRoomPresence(roomCode, mySeatIndex, setIsConnected);
+  }, [roomCode, mySeatIndex]);
+
+  // Automatic Host Failover when current hostUid is disconnected
+  useEffect(() => {
+    if (!room || !myUid) return;
+    const candidate = selectNextHostUid(room);
+    if (!candidate || candidate === room.hostUid) return;
+    if (candidate !== myUid) return;
+
+    const timer = window.setTimeout(() => {
+      void attemptHostFailover(room.roomCode);
+    }, 350);
+
+    return () => window.clearTimeout(timer);
+  }, [room, myUid]);
+
+  const isHost = Boolean(room && myUid && room.hostUid === myUid);
+  const mySeat = room && myUid ? findSeatByUid(room.seats, myUid) : null;
+  const myColor = (mySeat?.color as PlayerColor | undefined) ?? null;
+
+  // Start private match (host only)
+  const startPrivateMatchNow = useCallback(async () => {
+    const current = roomRef.current;
+    if (!current || !myUid || current.hostUid !== myUid || current.status !== 'waiting') return;
+    setStarting(true);
+    try {
+      const { seatsMap, engineSeats } = buildFinalSeatsForStart(current, false);
+      const initialMatch = createOnlineMatchState(
+        {
+          mode: 'private_room',
+          speed: (current.speed === 'quick_5m' ? 'quick_5m' : 'classic') as LudoSpeed,
+          seats: engineSeats,
+          matchId: `ludo-${current.roomCode}-${serverNow()}`,
+        },
+        serverNow()
+      );
+      await startRoomMatch(current.roomCode, seatsMap, initialMatch);
+    } finally {
+      setStarting(false);
+    }
+  }, [myUid]);
+
+  // Public Matchmaking auto-start (immediate when full, or bot backfill at 10s server deadline)
+  useEffect(() => {
+    if (!room || !isHost || room.visibility !== 'public' || room.status !== 'waiting') return;
+
+    const humanCount = getOrderedSeats(room.seats).filter((s) => !s.isBot && Boolean(s.uid)).length;
+    const triggerStart = async () => {
+      const latest = roomRef.current;
+      if (!latest || latest.status !== 'waiting' || latest.hostUid !== myUid) return;
+      const { seatsMap, engineSeats } = buildFinalSeatsForStart(latest, true);
+      const initialMatch = createOnlineMatchState(
+        {
+          mode: 'online_match',
+          speed: (latest.speed === 'quick_5m' ? 'quick_5m' : 'classic') as LudoSpeed,
+          seats: engineSeats,
+          matchId: `ludo-${latest.roomCode}-${serverNow()}`,
+        },
+        serverNow()
+      );
+      await startRoomMatch(latest.roomCode, seatsMap, initialMatch);
+    };
+
+    if (humanCount >= room.maxPlayers) {
+      void triggerStart();
+      return;
+    }
+
+    const deadline = room.matchmakingDeadlineMs;
+    if (!deadline) return;
+    const delayMs = Math.max(0, deadline - serverNow());
+    const id = window.setTimeout(() => {
+      void triggerStart();
+    }, delayMs);
+
+    return () => window.clearTimeout(id);
+  }, [room, isHost, myUid]);
+
+  // Host Authority: auto-skip phases, bot turns, 15s AFK & >6s disconnect auto-play
+  useEffect(() => {
+    if (!room || !isHost || room.status !== 'playing' || !room.matchState) return;
+    const match = room.matchState;
+    if (match.phase === 'finished') return;
+
+    const seq = room.actionSeq;
+    const activeColor = getCurrentPlayerColor(match);
+    const activeSeat = Object.values(room.seats).find((s) => s.color === activeColor) ?? null;
+
+    // 1. Auto-advance after no_valid_moves or three_sixes_forfeit (after 710ms dice tumble + ~950ms toast)
+    if (match.phase === 'no_valid_moves' || match.phase === 'three_sixes_forfeit') {
+      const id = window.setTimeout(() => {
+        if (hostActionLockRef.current === seq) return;
+        hostActionLockRef.current = seq;
+        const nextMatch = advanceTurnAfterSkip(match);
+        void publishRoomAction(
+          room.roomCode,
+          seq,
+          {
+            type: 'skip',
+            actorUid: myUid,
+            actorColor: activeColor,
+            diceValue: null,
+            tokenId: null,
+            autoPlayed: false,
+          },
+          nextMatch
+        );
+      }, 1650);
+      return () => window.clearTimeout(id);
+    }
+
+    // 2. Bot turn driven by current hostUid
+    if (activeSeat?.isBot) {
+      const delay = match.phase === 'awaiting_roll' ? getBotThinkDelayMs() : 900 + Math.round(Math.random() * 450);
+      const id = window.setTimeout(() => {
+        if (hostActionLockRef.current === seq) return;
+        hostActionLockRef.current = seq;
+
+        if (match.phase === 'awaiting_roll') {
+          const rolled = rollFairDice(match);
+          const nextMatch = applyDiceRoll(match, rolled);
+          void publishRoomAction(
+            room.roomCode,
+            seq,
+            {
+              type: 'roll',
+              actorUid: null,
+              actorColor: activeColor,
+              diceValue: rolled,
+              tokenId: null,
+              autoPlayed: false,
+            },
+            nextMatch
+          );
+        } else if (match.phase === 'awaiting_move') {
+          const chosen = chooseBotMove(match);
+          if (!chosen) return;
+          const nextMatch = applyMove(match, chosen.tokenId);
+          void publishRoomAction(
+            room.roomCode,
+            seq,
+            {
+              type: 'move',
+              actorUid: null,
+              actorColor: activeColor,
+              diceValue: match.diceValue,
+              tokenId: chosen.tokenId,
+              autoPlayed: false,
+            },
+            nextMatch
+          );
+        }
+      }, delay);
+      return () => window.clearTimeout(id);
+    }
+
+    // 3. Human 15s AFK timeout OR >6s disconnect auto-play
+    const baseDeadline = room.turnDeadlineMs ?? serverNow() + 15_000;
+    let effectiveDeadline = baseDeadline;
+    if (activeSeat && !activeSeat.connected && activeSeat.disconnectedAtMs !== null) {
+      effectiveDeadline = Math.min(baseDeadline, activeSeat.disconnectedAtMs + DISCONNECT_AUTOPLAY_MS);
+    }
+
+    const waitMs = Math.max(200, effectiveDeadline - serverNow());
+    const id = window.setTimeout(() => {
+      if (hostActionLockRef.current === seq) return;
+      hostActionLockRef.current = seq;
+
+      if (match.phase === 'awaiting_roll') {
+        const rolled = rollFairDice(match);
+        const nextMatch = applyDiceRoll(match, rolled);
+        void publishRoomAction(
+          room.roomCode,
+          seq,
+          {
+            type: 'roll',
+            actorUid: activeSeat?.uid ?? null,
+            actorColor: activeColor,
+            diceValue: rolled,
+            tokenId: null,
+            autoPlayed: true,
+          },
+          nextMatch
+        );
+      } else if (match.phase === 'awaiting_move') {
+        const chosen = chooseBotMove(match);
+        if (!chosen) return;
+        const nextMatch = applyMove(match, chosen.tokenId);
+        void publishRoomAction(
+          room.roomCode,
+          seq,
+          {
+            type: 'move',
+            actorUid: activeSeat?.uid ?? null,
+            actorColor: activeColor,
+            diceValue: match.diceValue,
+            tokenId: chosen.tokenId,
+            autoPlayed: true,
+          },
+          nextMatch
+        );
+      }
+    }, waitMs);
+
+    return () => window.clearTimeout(id);
+  }, [room, isHost, myUid]);
+
+  // Host Authority: Quick 5-Minute Mode server-clock expiration
+  useEffect(() => {
+    if (!room || !isHost || room.status !== 'playing' || !room.matchState) return;
+    const match = room.matchState;
+    if (match.speed !== 'quick_5m' || match.phase === 'finished') return;
+
+    const remaining = computeQuickRemainingSeconds(match.startedAtMs, serverNow());
+    const id = window.setTimeout(() => {
+      const latest = roomRef.current;
+      if (!latest || latest.status !== 'playing' || !latest.matchState) return;
+      if (latest.matchState.phase === 'finished') return;
+      const resolved = resolveTimeExpired(latest.matchState);
+      void publishRoomAction(
+        latest.roomCode,
+        latest.actionSeq,
+        {
+          type: 'time_expired',
+          actorUid: myUid,
+          actorColor: null,
+          diceValue: null,
+          tokenId: null,
+          autoPlayed: false,
+        },
+        resolved
+      );
+    }, Math.max(250, remaining * 1000 + 250));
+
+    return () => window.clearTimeout(id);
+  }, [room?.roomCode, room?.status, room?.matchState?.startedAtMs, room?.matchState?.phase, isHost, myUid]);
+
+  // Free-Tier Room Auto-Cleanup: delete finished room 60 seconds after completion
+  useEffect(() => {
+    if (!room || !isHost || room.status !== 'finished' || !room.finishedAtMs) return;
+    const remainingMs = Math.max(500, room.finishedAtMs + FINISHED_ROOM_CLEANUP_MS - serverNow());
+    const id = window.setTimeout(() => {
+      const latest = roomRef.current;
+      if (!latest || latest.status !== 'finished') return;
+      void deleteRoomSafely(latest.roomCode, {
+        gameId: latest.gameId,
+        queueBucket: latest.queueBucket,
+      });
+    }, remainingMs);
+
+    return () => window.clearTimeout(id);
+  }, [room?.roomCode, room?.status, room?.finishedAtMs, isHost]);
+
+  const submitHumanRoll = useCallback(async () => {
+    const current = roomRef.current;
+    if (!current || !myUid || !myColor || current.status !== 'playing' || !current.matchState) {
+      return;
+    }
+    const match = current.matchState;
+    if (match.phase !== 'awaiting_roll' || getCurrentPlayerColor(match) !== myColor) return;
+
+    const rolled = rollFairDice(match);
+    const nextMatch = applyDiceRoll(match, rolled);
+    await publishRoomAction(
+      current.roomCode,
+      current.actionSeq,
+      {
+        type: 'roll',
+        actorUid: myUid,
+        actorColor: myColor,
+        diceValue: rolled,
+        tokenId: null,
+        autoPlayed: false,
+      },
+      nextMatch
+    );
+  }, [myUid, myColor]);
+
+  const submitHumanMove = useCallback(
+    async (tokenId: string) => {
+      const current = roomRef.current;
+      if (!current || !myUid || !myColor || current.status !== 'playing' || !current.matchState) {
+        return;
+      }
+      const match = current.matchState;
+      if (match.phase !== 'awaiting_move' || getCurrentPlayerColor(match) !== myColor) return;
+      if (!match.validMoves.some((m) => m.tokenId === tokenId)) return;
+
+      const nextMatch = applyMove(match, tokenId);
+      await publishRoomAction(
+        current.roomCode,
+        current.actionSeq,
+        {
+          type: 'move',
+          actorUid: myUid,
+          actorColor: myColor,
+          diceValue: match.diceValue,
+          tokenId,
+          autoPlayed: false,
+        },
+        nextMatch
+      );
+    },
+    [myUid, myColor]
+  );
+
+  const updateMyNickname = useCallback(
+    async (nextName: string) => {
+      if (!roomCode || mySeatIndex === null) return;
+      await updateLobbySeatProfile(roomCode, mySeatIndex, {
+        nickname: nextName,
+        avatarId: profileRef.current.avatarId,
+      });
+    },
+    [roomCode, mySeatIndex]
+  );
+
+  const toggleFillWithBots = useCallback(
+    async (next: boolean) => {
+      if (!roomCode || !isHost) return;
+      await updateRoomFillWithBots(roomCode, next);
+    },
+    [roomCode, isHost]
+  );
+
+  const kickPlayerSeat = useCallback(
+    async (seatIndex: number) => {
+      if (!roomCode || !myUid || !isHost) return;
+      await kickLobbySeat(roomCode, myUid, seatIndex);
+    },
+    [roomCode, myUid, isHost]
+  );
+
+  const sendReaction = useCallback(
+    async (emoji: ReactionEmoji) => {
+      if (!roomCode || mySeatIndex === null || !myUid) return;
+      await sendRoomReaction(roomCode, mySeatIndex, myUid, emoji);
+    },
+    [roomCode, mySeatIndex, myUid]
+  );
+
+  const triggerPrivateRematch = useCallback(async () => {
+    const current = roomRef.current;
+    if (!current || current.visibility !== 'private') return;
+    const orderedSeats = getOrderedSeats(current.seats);
+    const engineSeats: OnlineSeatInput[] = orderedSeats.map((seat) => ({
+      color: seat.color as PlayerColor,
+      name: seat.name,
+      avatarId: seat.avatarId,
+      isBot: seat.isBot,
+    }));
+    const freshMatch = createOnlineMatchState(
+      {
+        mode: 'private_room',
+        speed: (current.speed === 'quick_5m' ? 'quick_5m' : 'classic') as LudoSpeed,
+        seats: engineSeats,
+        matchId: `ludo-${current.roomCode}-${serverNow()}`,
+      },
+      serverNow()
+    );
+    await rematchPrivateRoom(current.roomCode, current.seats, freshMatch);
+  }, []);
+
+  return {
+    room,
+    myUid,
+    mySeatIndex,
+    myColor,
+    isHost,
+    isConnected,
+    busy,
+    starting,
+    error,
+    clearError,
+    createPrivateRoom,
+    joinPrivateRoom,
+    startOnlineMatchmaking,
+    leaveActiveRoom,
+    updateMyNickname,
+    toggleFillWithBots,
+    kickPlayerSeat,
+    startPrivateMatchNow,
+    submitHumanRoll,
+    submitHumanMove,
+    sendReaction,
+    triggerPrivateRematch,
+  };
+}
