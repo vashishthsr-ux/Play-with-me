@@ -673,17 +673,47 @@ export async function publishRoomAction<TMatchState extends { phase: string }>(
   const db = getFirebaseDatabase();
   const roomRef = ref(db, `rooms/${roomCode}`);
 
-  const tx = await runTransaction(roomRef, (currentRaw) => {
-    const current = normalizeRoomRecord<TMatchState>(currentRaw);
-    if (!current || current.status !== 'playing') return undefined;
-    if (current.actionSeq !== expectedSeq) return undefined;
+  // Read current room safely once before applying targeted update
+  const currentRaw = await new Promise<unknown>((resolve, reject) => {
+    let settled = false;
+    let unsubscribe: (() => void) | null = null;
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
+      cb();
+    };
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error('Timed out while syncing the current turn.')));
+    }, 10000);
 
-    const now = serverNow();
-    const nextSeq = expectedSeq + 1;
-    const isFinished = nextMatchState.phase === 'finished';
+    const unsub = onValue(
+      roomRef,
+      (snapshot) => finish(() => resolve(snapshot.exists() ? snapshot.val() : null)),
+      (error) => finish(() => reject(error))
+    );
+    if (settled) {
+      unsub();
+    } else {
+      unsubscribe = unsub;
+    }
+  });
 
-    return {
-      ...current,
+  const current = normalizeRoomRecord<TMatchState>(currentRaw);
+  if (!current || current.status !== 'playing') return false;
+  if (current.actionSeq !== expectedSeq) return false;
+
+  const now = serverNow();
+  const nextSeq = expectedSeq + 1;
+  const isFinished = nextMatchState.phase === 'finished';
+
+  // Strip any undefined fields and update only action fields so reactions/members/seats stay untouched
+  const payload = JSON.parse(
+    JSON.stringify({
       status: isFinished ? 'finished' : 'playing',
       actionSeq: nextSeq,
       lastAction: {
@@ -695,10 +725,11 @@ export async function publishRoomAction<TMatchState extends { phase: string }>(
       turnDeadlineMs: isFinished ? null : now + TURN_AFK_TIMEOUT_MS,
       finishedAtMs: isFinished ? now : null,
       updatedAtMs: now,
-    };
-  });
+    })
+  ) as Record<string, unknown>;
 
-  return tx.committed;
+  await update(roomRef, payload);
+  return true;
 }
 
 export async function sendRoomReaction(
