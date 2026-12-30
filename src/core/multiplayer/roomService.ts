@@ -200,116 +200,155 @@ export async function joinRoom<TMatchState = unknown>(
   let assignedSeatIndex = -1;
   let rejoinedExistingSeat = false;
   let abortReason = 'Could not join this room.';
+  let stopPriming: () => void = () => {};
 
-  const tx = await runTransaction(
-    roomRef,
-    (currentRaw) => {
-      if (currentRaw === null) {
-        abortReason = 'Room not found or has already expired.';
-        return undefined;
-      }
+  try {
+    // Prime Firebase's local cache with a live listener first so runTransaction
+    // does not fire with null on a cold path and abort before checking the server.
+    const initialExists = await new Promise<boolean>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(new Error('Timed out while looking up this room. Please try again.'));
+        }
+      }, 10000);
 
-      const current = normalizeRoomRecord<TMatchState>(currentRaw, normalizeMatchState);
-      if (!current) {
-        abortReason = 'Room data is invalid.';
-        return undefined;
-      }
+      stopPriming = onValue(
+        roomRef,
+        (snapshot) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(snapshot.exists());
+          }
+        },
+        (error) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(error);
+          }
+        }
+      );
+    });
 
-      if (current.gameId !== params.expectedGameId) {
-        abortReason = 'This room code belongs to a different game.';
-        return undefined;
-      }
+    if (!initialExists) {
+      throw new Error('Room not found or has already expired.');
+    }
 
-      const now = serverNow();
-      const existingSeat = findSeatByUid(current.seats, params.uid);
+    const tx = await runTransaction(
+      roomRef,
+      (currentRaw) => {
+        if (currentRaw === null) {
+          abortReason = 'Room not found or has already expired.';
+          return undefined;
+        }
 
-      // Safeguard #4: Idempotent rejoin if auth.uid already occupies a seat.
-      if (existingSeat) {
-        assignedSeatIndex = existingSeat.seatIndex;
-        rejoinedExistingSeat = true;
-        const nextSeats = {
-          ...current.seats,
-          [String(existingSeat.seatIndex)]: {
-            ...existingSeat,
-            connected: true,
-            disconnectedAtMs: null,
-            lastSeenMs: now,
-            name:
-              current.status === 'waiting'
-                ? params.profile.nickname.trim().slice(0, 16) || existingSeat.name
-                : existingSeat.name,
-            avatarId: current.status === 'waiting' ? params.profile.avatarId : existingSeat.avatarId,
-          },
+        const current = normalizeRoomRecord<TMatchState>(currentRaw, normalizeMatchState);
+        if (!current) {
+          abortReason = 'Room data is invalid.';
+          return undefined;
+        }
+
+        if (current.gameId !== params.expectedGameId) {
+          abortReason = 'This room code belongs to a different game.';
+          return undefined;
+        }
+
+        const now = serverNow();
+        const existingSeat = findSeatByUid(current.seats, params.uid);
+
+        // Safeguard #4: Idempotent rejoin if auth.uid already occupies a seat.
+        if (existingSeat) {
+          assignedSeatIndex = existingSeat.seatIndex;
+          rejoinedExistingSeat = true;
+          const nextSeats = {
+            ...current.seats,
+            [String(existingSeat.seatIndex)]: {
+              ...existingSeat,
+              connected: true,
+              disconnectedAtMs: null,
+              lastSeenMs: now,
+              name:
+                current.status === 'waiting'
+                  ? params.profile.nickname.trim().slice(0, 16) || existingSeat.name
+                  : existingSeat.name,
+              avatarId: current.status === 'waiting' ? params.profile.avatarId : existingSeat.avatarId,
+            },
+          };
+          const nextMembers = { ...current.members, [params.uid]: true as const };
+          return {
+            ...current,
+            seats: nextSeats,
+            members: nextMembers,
+            updatedAtMs: now,
+          };
+        }
+
+        if (current.status !== 'waiting') {
+          abortReason = 'This match has already started.';
+          return undefined;
+        }
+
+        const openIndex = findFirstOpenSeatIndex(current.seats, current.maxPlayers);
+        if (openIndex === null) {
+          abortReason = 'This room is already full.';
+          return undefined;
+        }
+
+        const colors = params.getSeatColors(current.maxPlayers);
+        const seatColor = colors[openIndex] ?? 'red';
+        assignedSeatIndex = openIndex;
+        rejoinedExistingSeat = false;
+
+        const newSeat: RoomSeat = {
+          seatIndex: openIndex,
+          color: seatColor,
+          uid: params.uid,
+          name: params.profile.nickname.trim().slice(0, 16) || `Player ${openIndex + 1}`,
+          avatarId: params.profile.avatarId || 'crown',
+          isBot: false,
+          connected: true,
+          joinedAtMs: now,
+          lastSeenMs: now,
+          disconnectedAtMs: null,
         };
-        const nextMembers = { ...current.members, [params.uid]: true as const };
+
         return {
           ...current,
-          seats: nextSeats,
-          members: nextMembers,
+          seats: {
+            ...current.seats,
+            [String(openIndex)]: newSeat,
+          },
+          members: {
+            ...current.members,
+            [params.uid]: true as const,
+          },
           updatedAtMs: now,
         };
-      }
+      },
+      { applyLocally: false }
+    );
 
-      if (current.status !== 'waiting') {
-        abortReason = 'This match has already started.';
-        return undefined;
-      }
+    if (!tx.committed || !tx.snapshot.exists() || assignedSeatIndex < 0) {
+      throw new Error(abortReason);
+    }
 
-      const openIndex = findFirstOpenSeatIndex(current.seats, current.maxPlayers);
-      if (openIndex === null) {
-        abortReason = 'This room is already full.';
-        return undefined;
-      }
+    const normalized = normalizeRoomRecord<TMatchState>(tx.snapshot.val(), normalizeMatchState);
+    if (!normalized) {
+      throw new Error('Room state could not be loaded.');
+    }
 
-      const colors = params.getSeatColors(current.maxPlayers);
-      const seatColor = colors[openIndex] ?? 'red';
-      assignedSeatIndex = openIndex;
-      rejoinedExistingSeat = false;
-
-      const newSeat: RoomSeat = {
-        seatIndex: openIndex,
-        color: seatColor,
-        uid: params.uid,
-        name: params.profile.nickname.trim().slice(0, 16) || `Player ${openIndex + 1}`,
-        avatarId: params.profile.avatarId || 'crown',
-        isBot: false,
-        connected: true,
-        joinedAtMs: now,
-        lastSeenMs: now,
-        disconnectedAtMs: null,
-      };
-
-      return {
-        ...current,
-        seats: {
-          ...current.seats,
-          [String(openIndex)]: newSeat,
-        },
-        members: {
-          ...current.members,
-          [params.uid]: true as const,
-        },
-        updatedAtMs: now,
-      };
-    },
-    { applyLocally: false }
-  );
-
-  if (!tx.committed || !tx.snapshot.exists() || assignedSeatIndex < 0) {
-    throw new Error(abortReason);
+    saveActiveRoomSession({ roomCode: normalized.roomCode, gameId: normalized.gameId });
+    return {
+      room: normalized,
+      seatIndex: assignedSeatIndex,
+      rejoined: rejoinedExistingSeat,
+    };
+  } finally {
+    stopPriming();
   }
-
-  const normalized = normalizeRoomRecord<TMatchState>(tx.snapshot.val(), normalizeMatchState);
-  if (!normalized) {
-    throw new Error('Room state could not be loaded.');
-  }
-
-  saveActiveRoomSession({ roomCode: normalized.roomCode, gameId: normalized.gameId });
-  return {
-    room: normalized,
-    seatIndex: assignedSeatIndex,
-    rejoined: rejoinedExistingSeat,
-  };
 }
 
 export function subscribeToRoom<TMatchState = unknown>(
