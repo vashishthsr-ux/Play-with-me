@@ -410,8 +410,17 @@ export function useLudoOnlineRoom({
   // Start private match (host only)
   const startPrivateMatchNow = useCallback(async () => {
     const current = roomRef.current;
-    if (!current || !myUid || current.hostUid !== myUid || current.status !== 'waiting') return;
+    if (!current || !myUid || current.hostUid !== myUid || current.status !== 'waiting') {
+      console.warn('[startPrivateMatchNow] skipped:', {
+        hasRoom: Boolean(current),
+        hasUid: Boolean(myUid),
+        isHost: Boolean(current && myUid && current.hostUid === myUid),
+        status: current?.status,
+      });
+      return;
+    }
     setStarting(true);
+    setError(null);
     try {
       const { seatsMap, engineSeats } = buildFinalSeatsForStart(current, false);
       const initialMatch = createOnlineMatchState(
@@ -423,7 +432,16 @@ export function useLudoOnlineRoom({
         },
         serverNow()
       );
-      await startRoomMatch(current.roomCode, seatsMap, initialMatch);
+      const started = await startRoomMatch(current.roomCode, seatsMap, initialMatch);
+      if (!started) {
+        const msg = 'Could not start the match because the room is no longer waiting.';
+        console.warn('[startPrivateMatchNow]', msg);
+        setError(msg);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to start the match.';
+      console.error('[startPrivateMatchNow] error:', err);
+      setError(msg);
     } finally {
       setStarting(false);
     }
