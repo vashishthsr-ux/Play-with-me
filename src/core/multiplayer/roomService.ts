@@ -594,19 +594,50 @@ export async function startRoomMatch<TMatchState>(
 ): Promise<boolean> {
   const db = getFirebaseDatabase();
   const roomRef = ref(db, `rooms/${roomCode}`);
-  let queueToRemove: { gameId: string; queueBucket: string } | null = null;
 
-  const tx = await runTransaction(roomRef, (currentRaw) => {
-    const current = normalizeRoomRecord<TMatchState>(currentRaw);
-    if (!current || current.status !== 'waiting') return undefined;
+  // Read current room safely once (handles both sync cached callbacks and cold async reads)
+  const currentRaw = await new Promise<unknown>((resolve, reject) => {
+    let settled = false;
+    let unsubscribe: (() => void) | null = null;
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
+      cb();
+    };
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error('Timed out while reading room before starting.')));
+    }, 10000);
 
-    const now = serverNow();
-    if (current.queueBucket) {
-      queueToRemove = { gameId: current.gameId, queueBucket: current.queueBucket };
+    const unsub = onValue(
+      roomRef,
+      (snapshot) => finish(() => resolve(snapshot.exists() ? snapshot.val() : null)),
+      (error) => finish(() => reject(error))
+    );
+    if (settled) {
+      unsub();
+    } else {
+      unsubscribe = unsub;
     }
+  });
 
-    return {
-      ...current,
+  const current = normalizeRoomRecord<TMatchState>(currentRaw);
+  if (!current) {
+    throw new Error('Could not read room data to start the match.');
+  }
+  if (current.status !== 'waiting') {
+    return false;
+  }
+
+  const now = serverNow();
+  // Strip any undefined fields (which Firebase RTDB rejects) and update only the start fields
+  // so members and reactions nodes are left untouched.
+  const payload = JSON.parse(
+    JSON.stringify({
       status: 'playing',
       seats: finalSeats,
       matchState: initialMatchState,
@@ -617,17 +648,20 @@ export async function startRoomMatch<TMatchState>(
       actionSeq: 0,
       lastAction: null,
       updatedAtMs: now,
-    };
-  });
+    })
+  ) as Record<string, unknown>;
 
-  if (tx.committed && queueToRemove) {
-    const { gameId, queueBucket } = queueToRemove;
-    await remove(ref(db, `matchmaking/${gameId}/${queueBucket}/${roomCode}`)).catch(() => {
-      // Ignore
-    });
+  await update(roomRef, payload);
+
+  if (current.queueBucket) {
+    await remove(ref(db, `matchmaking/${current.gameId}/${current.queueBucket}/${roomCode}`)).catch(
+      () => {
+        // Ignore cleanup race
+      }
+    );
   }
 
-  return tx.committed;
+  return true;
 }
 
 export async function publishRoomAction<TMatchState extends { phase: string }>(
