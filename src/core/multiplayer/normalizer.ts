@@ -10,7 +10,7 @@ import {
 
 export const STALE_ROOM_TTL_MS = 30 * 60 * 1000;
 export const FINISHED_ROOM_CLEANUP_MS = 60 * 1000;
-export const TURN_AFK_TIMEOUT_MS = 15 * 1000;
+export const TURN_AFK_TIMEOUT_MS = 45 * 1000;
 export const DISCONNECT_AUTOPLAY_MS = 6 * 1000;
 export const MATCHMAKING_COUNTDOWN_MS = 10 * 1000;
 export const REACTION_COOLDOWN_MS = 2 * 1000;
