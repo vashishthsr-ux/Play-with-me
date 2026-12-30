@@ -598,7 +598,7 @@ export function useLudoOnlineRoom({
     }
 
     // 3. Human 15s AFK timeout OR >6s disconnect auto-play
-    const baseDeadline = room.turnDeadlineMs ?? serverNow() + 15_000;
+    const baseDeadline = room.turnDeadlineMs ?? serverNow() + 45_000;
     let effectiveDeadline = baseDeadline;
     if (activeSeat && !activeSeat.connected && activeSeat.disconnectedAtMs !== null) {
       effectiveDeadline = Math.min(baseDeadline, activeSeat.disconnectedAtMs + DISCONNECT_AUTOPLAY_MS);
