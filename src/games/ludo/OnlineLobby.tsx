@@ -60,7 +60,7 @@ export function OnlineLobby({
   const orderedSeats = getOrderedSeats(room.seats);
   const humanSeats = orderedSeats.filter((s) => !s.isBot && Boolean(s.uid));
   const seatColors = getColorsForMatch(room.maxPlayers, 'red');
-  const inviteUrl = buildSiteUrl(`/ludo?room=${room.roomCode}`);
+  const inviteUrl = buildSiteUrl(`/games/ludo?room=${room.roomCode}`);
   const formattedCode = `${room.roomCode.slice(0, 3)} ${room.roomCode.slice(3)}`;
   const canStart = isHost && humanSeats.length >= 2 && !starting;
 
@@ -99,9 +99,11 @@ export function OnlineLobby({
     if (!clean) return;
     setSavingName(true);
     try {
-      updateProfile({ nickname: clean, avatarId: profile.avatarId });
       await onUpdateNickname(clean);
+      updateProfile({ nickname: clean, avatarId: profile.avatarId });
       setEditingName(false);
+    } catch (err) {
+      console.error('[OnlineLobby] updateNickname failed:', err);
     } finally {
       setSavingName(false);
     }
@@ -367,7 +369,9 @@ export function OnlineLobby({
                     type="button"
                     onClick={() => {
                       soundManager.playClick();
-                      void onKickSeat(seat.seatIndex);
+                      void onKickSeat(seat.seatIndex).catch((err) => {
+                        console.error('[OnlineLobby] kickSeat failed:', err);
+                      });
                     }}
                     title="Kick seat"
                     className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-bold text-rose-300 hover:bg-rose-500/20 transition-colors cursor-pointer"
@@ -401,7 +405,9 @@ export function OnlineLobby({
                 checked={room.fillWithBots}
                 onChange={(e) => {
                   soundManager.playClick();
-                  void onToggleFillWithBots(e.target.checked);
+                  void onToggleFillWithBots(e.target.checked).catch((err) => {
+                    console.error('[OnlineLobby] toggleFillWithBots failed:', err);
+                  });
                 }}
                 className="h-4 w-4 accent-amber-400 cursor-pointer"
               />
