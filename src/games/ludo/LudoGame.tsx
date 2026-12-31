@@ -283,6 +283,7 @@ export function LudoGame() {
 
   // Timers cleanup ref
   const timeoutsRef = useRef<number[]>([]);
+  const toastTimerRef = useRef<number | null>(null);
   const clearAllTimeouts = useCallback(() => {
     timeoutsRef.current.forEach((id) => window.clearTimeout(id));
     timeoutsRef.current = [];
@@ -296,12 +297,16 @@ export function LudoGame() {
 
   const showToast = useCallback(
     (message: string, tone: 'info' | 'warning' | 'success' = 'info', durationMs = 1500) => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
       setToast({ message, tone });
-      schedule(() => {
+      toastTimerRef.current = window.setTimeout(() => {
+        toastTimerRef.current = null;
         setToast((prev) => (prev?.message === message ? null : prev));
       }, durationMs);
     },
-    [schedule]
+    []
   );
 
   const handleClearUrlRoomParam = useCallback(() => {
@@ -312,11 +317,18 @@ export function LudoGame() {
     }
   }, [searchParams, setSearchParams]);
 
+  const handleOnlineNotice = useCallback(
+    (msg: string, tone: 'info' | 'warning' | 'success' = 'info') => {
+      showToast(msg, tone, 2000);
+    },
+    [showToast]
+  );
+
   const online = useLudoOnlineRoom({
     profile,
     urlRoomCode,
     onClearUrlRoomParam: handleClearUrlRoomParam,
-    onNotice: (msg, tone = 'info') => showToast(msg, tone, 2000),
+    onNotice: handleOnlineNotice,
   });
 
   const isOnlinePlaying =
@@ -326,6 +338,14 @@ export function LudoGame() {
   const match = isOnlinePlaying ? (onlineDisplayedMatch ?? online.room?.matchState ?? null) : localMatch;
   const matchRef = useRef<MatchState | null>(null);
   matchRef.current = match;
+
+  // Surface online errors in lobby and active gameplay (not just mode selector)
+  const hasOnlineRoom = Boolean(online.room);
+  useEffect(() => {
+    if (!online.error || !hasOnlineRoom) return;
+    showToast(online.error, 'warning', 3500);
+    online.clearError();
+  }, [online.error, hasOnlineRoom, online.clearError, showToast]);
 
   // Tick server-adjusted clock every 200ms while in an online game
   useEffect(() => {
@@ -359,7 +379,13 @@ export function LudoGame() {
   }, [match !== null]);
 
   useEffect(() => {
-    return () => clearAllTimeouts();
+    return () => {
+      clearAllTimeouts();
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
   }, [clearAllTimeouts]);
 
   const resetVisualAnimations = useCallback(() => {
@@ -514,6 +540,7 @@ export function LudoGame() {
     lastProcessedSeqRef.current = remoteSeq;
     const action = online.room.lastAction;
     if (!action) {
+      resetVisualAnimations();
       setOnlineDisplayedMatch(remoteMatch);
       return;
     }
@@ -568,6 +595,7 @@ export function LudoGame() {
       }
     }
 
+    resetVisualAnimations();
     setOnlineDisplayedMatch(remoteMatch);
     if (remoteMatch.phase === 'finished') {
       soundManager.playWinFanfare();
@@ -646,7 +674,7 @@ export function LudoGame() {
         return next;
       });
     }, 710);
-  }, [match, isRolling, isAnimatingMove, isOnlinePlaying, online, schedule, showToast]);
+  }, [match, isRolling, isAnimatingMove, isOnlinePlaying, online.submitHumanRoll, schedule, showToast]);
 
   // Local auto-advance after 1s on 'no_valid_moves' or 'three_sixes_forfeit'
   useEffect(() => {
@@ -686,7 +714,8 @@ export function LudoGame() {
     isAnimatingMove,
     isRolling,
     isOnlinePlaying,
-    online,
+    online.myColor,
+    online.submitHumanMove,
     schedule,
     executeLocalAnimatedMove,
   ]);
@@ -742,7 +771,7 @@ export function LudoGame() {
         executeLocalAnimatedMove(move);
       }
     },
-    [match, isAnimatingMove, isRolling, isOnlinePlaying, online, executeLocalAnimatedMove]
+    [match, isAnimatingMove, isRolling, isOnlinePlaying, online.myColor, online.submitHumanMove, executeLocalAnimatedMove]
   );
 
   // 1. Waiting Screens for Online Rooms (Private Lobby or Public Matchmaking)
