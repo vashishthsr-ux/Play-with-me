@@ -483,19 +483,40 @@ export function useLudoOnlineRoom({
     return () => window.clearTimeout(id);
   }, [room, isHost, myUid]);
 
-  // Host Authority: auto-skip phases, bot turns, 15s AFK & >6s disconnect auto-play
+  const activeTurnColor =
+    room?.status === 'playing' && room.matchState
+      ? getCurrentPlayerColor(room.matchState)
+      : null;
+  const activeTurnSeat =
+    room && activeTurnColor
+      ? (Object.values(room.seats).find((s) => s.color === activeTurnColor) ?? null)
+      : null;
+  const activeSeatIsBot = Boolean(activeTurnSeat?.isBot);
+  const activeSeatConnected = activeTurnSeat ? Boolean(activeTurnSeat.connected) : true;
+  const activeSeatDisconnectedAtMs = activeTurnSeat?.disconnectedAtMs ?? null;
+
+  // Host Authority: auto-skip phases, bot turns, 45s AFK & >6s disconnect auto-play
   useEffect(() => {
-    if (!room || !isHost || room.status !== 'playing' || !room.matchState) return;
-    const match = room.matchState;
+    const currentRoom = roomRef.current;
+    if (!currentRoom || !myUid || currentRoom.status !== 'playing' || !currentRoom.matchState) {
+      return;
+    }
+    const match = currentRoom.matchState;
     if (match.phase === 'finished') return;
 
-    const seq = room.actionSeq;
+    const isSkipPhase =
+      match.phase === 'no_valid_moves' || match.phase === 'three_sixes_forfeit';
+    if (!isHost && !isSkipPhase) return;
+
+    const seq = currentRoom.actionSeq;
+    const roomCodeForTurn = currentRoom.roomCode;
     const activeColor = getCurrentPlayerColor(match);
-    const activeSeat = Object.values(room.seats).find((s) => s.color === activeColor) ?? null;
+    const activeSeat =
+      Object.values(currentRoom.seats).find((s) => s.color === activeColor) ?? null;
     let disposed = false;
     let retryTimer: number | null = null;
 
-    const runHostAction = (
+    const runTurnAction = (
       action: {
         type: 'roll' | 'move' | 'skip' | 'time_expired';
         actorUid: string | null;
@@ -509,22 +530,22 @@ export function useLudoOnlineRoom({
     ) => {
       if (disposed || hostActionLockRef.current === seq) return;
       hostActionLockRef.current = seq;
-      void publishRoomAction(room.roomCode, seq, action, nextMatch)
+      void publishRoomAction(roomCodeForTurn, seq, action, nextMatch)
         .then((committed) => {
           if (!committed && hostActionLockRef.current === seq) {
-            console.warn('[hostAction] did not commit:', { seq, type: action.type });
+            console.warn('[turnAction] did not commit:', { seq, type: action.type, isHost });
             hostActionLockRef.current = -1;
           }
         })
         .catch((err) => {
-          console.error('[hostAction] failed:', { seq, type: action.type, err });
+          console.error('[turnAction] failed:', { seq, type: action.type, isHost, attempt, err });
           setError(err instanceof Error ? err.message : 'Failed to sync turn.');
           if (hostActionLockRef.current === seq) {
             hostActionLockRef.current = -1;
           }
-          if (!disposed && attempt < 1 && roomRef.current?.actionSeq === seq) {
+          if (!disposed && attempt < 4 && roomRef.current?.actionSeq === seq) {
             retryTimer = window.setTimeout(() => {
-              runHostAction(action, nextMatch, attempt + 1);
+              runTurnAction(action, nextMatch, attempt + 1);
             }, 1500);
           }
         });
@@ -540,65 +561,97 @@ export function useLudoOnlineRoom({
       };
     };
 
-    // 1. Auto-advance after no_valid_moves or three_sixes_forfeit (after 710ms dice tumble + ~950ms toast)
-    if (match.phase === 'no_valid_moves' || match.phase === 'three_sixes_forfeit') {
+    // 1. Auto-advance after no_valid_moves or three_sixes_forfeit.
+    // Host advances at 1.65s; non-host runs a backup skip at 5s so a stalled/reconnecting host won't freeze both players.
+    if (isSkipPhase) {
+      const delayMs = isHost ? 1650 : 5000;
       const id = window.setTimeout(() => {
-        const nextMatch = advanceTurnAfterSkip(match);
-        runHostAction(
-          {
-            type: 'skip',
-            actorUid: myUid,
-            actorColor: activeColor,
-            diceValue: null,
-            tokenId: null,
-            autoPlayed: false,
-          },
-          nextMatch
-        );
-      }, 1650);
+        const latest = roomRef.current;
+        if (!latest || latest.status !== 'playing' || !latest.matchState) return;
+        if (latest.actionSeq !== seq) return;
+        try {
+          const nextMatch = advanceTurnAfterSkip(latest.matchState);
+          if (
+            nextMatch.phase === latest.matchState.phase &&
+            nextMatch.currentTurnIndex === latest.matchState.currentTurnIndex
+          ) {
+            console.error('[turnAction] advanceTurnAfterSkip did not advance turn or phase:', {
+              seq,
+              phase: latest.matchState.phase,
+              currentTurnIndex: latest.matchState.currentTurnIndex,
+            });
+          }
+          runTurnAction(
+            {
+              type: 'skip',
+              actorUid: myUid,
+              actorColor: activeColor,
+              diceValue: null,
+              tokenId: null,
+              autoPlayed: !isHost,
+            },
+            nextMatch
+          );
+        } catch (err) {
+          console.error('[turnAction] advanceTurnAfterSkip threw:', err);
+          setError(err instanceof Error ? err.message : 'Failed to pass turn.');
+        }
+      }, delayMs);
       return cleanupTimers(id);
     }
 
     // 2. Bot turn driven by current hostUid
     if (activeSeat?.isBot) {
-      const delay = match.phase === 'awaiting_roll' ? getBotThinkDelayMs() : 900 + Math.round(Math.random() * 450);
+      const delay =
+        match.phase === 'awaiting_roll'
+          ? getBotThinkDelayMs()
+          : 900 + Math.round(Math.random() * 450);
       const id = window.setTimeout(() => {
-        if (match.phase === 'awaiting_roll') {
-          const rolled = rollFairDice(match);
-          const nextMatch = applyDiceRoll(match, rolled);
-          runHostAction(
-            {
-              type: 'roll',
-              actorUid: null,
-              actorColor: activeColor,
-              diceValue: rolled,
-              tokenId: null,
-              autoPlayed: false,
-            },
-            nextMatch
-          );
-        } else if (match.phase === 'awaiting_move') {
-          const chosen = chooseBotMove(match);
-          if (!chosen) return;
-          const nextMatch = applyMove(match, chosen.tokenId);
-          runHostAction(
-            {
-              type: 'move',
-              actorUid: null,
-              actorColor: activeColor,
-              diceValue: match.diceValue,
-              tokenId: chosen.tokenId,
-              autoPlayed: false,
-            },
-            nextMatch
-          );
+        const latest = roomRef.current;
+        if (!latest || latest.status !== 'playing' || !latest.matchState) return;
+        if (latest.actionSeq !== seq) return;
+        const latestMatch = latest.matchState;
+        try {
+          if (latestMatch.phase === 'awaiting_roll') {
+            const rolled = rollFairDice(latestMatch);
+            const nextMatch = applyDiceRoll(latestMatch, rolled);
+            runTurnAction(
+              {
+                type: 'roll',
+                actorUid: null,
+                actorColor: activeColor,
+                diceValue: rolled,
+                tokenId: null,
+                autoPlayed: false,
+              },
+              nextMatch
+            );
+          } else if (latestMatch.phase === 'awaiting_move') {
+            const chosen = chooseBotMove(latestMatch);
+            if (!chosen) return;
+            const nextMatch = applyMove(latestMatch, chosen.tokenId);
+            runTurnAction(
+              {
+                type: 'move',
+                actorUid: null,
+                actorColor: activeColor,
+                diceValue: latestMatch.diceValue,
+                tokenId: chosen.tokenId,
+                autoPlayed: false,
+              },
+              nextMatch
+            );
+          }
+        } catch (err) {
+          console.error('[turnAction] bot turn threw:', err);
+          setError(err instanceof Error ? err.message : 'Bot turn failed.');
         }
       }, delay);
       return cleanupTimers(id);
     }
 
-    // 3. Human 15s AFK timeout OR >6s disconnect auto-play
-    const baseDeadline = room.turnDeadlineMs ?? serverNow() + 45_000;
+    // 3. Human 45s AFK timeout OR >6s disconnect auto-play
+    const baseDeadline = currentRoom.turnDeadlineMs ?? serverNow() + 45_000;
     let effectiveDeadline = baseDeadline;
     if (activeSeat && !activeSeat.connected && activeSeat.disconnectedAtMs !== null) {
       effectiveDeadline = Math.min(baseDeadline, activeSeat.disconnectedAtMs + DISCONNECT_AUTOPLAY_MS);
@@ -606,40 +659,60 @@ export function useLudoOnlineRoom({
 
     const waitMs = Math.max(200, effectiveDeadline - serverNow());
     const id = window.setTimeout(() => {
-      if (match.phase === 'awaiting_roll') {
-        const rolled = rollFairDice(match);
-        const nextMatch = applyDiceRoll(match, rolled);
-        runHostAction(
-          {
-            type: 'roll',
-            actorUid: activeSeat?.uid ?? null,
-            actorColor: activeColor,
-            diceValue: rolled,
-            tokenId: null,
-            autoPlayed: true,
-          },
-          nextMatch
-        );
-      } else if (match.phase === 'awaiting_move') {
-        const chosen = chooseBotMove(match);
-        if (!chosen) return;
-        const nextMatch = applyMove(match, chosen.tokenId);
-        runHostAction(
-          {
-            type: 'move',
-            actorUid: activeSeat?.uid ?? null,
-            actorColor: activeColor,
-            diceValue: match.diceValue,
-            tokenId: chosen.tokenId,
-            autoPlayed: true,
-          },
-          nextMatch
-        );
+      const latest = roomRef.current;
+      if (!latest || latest.status !== 'playing' || !latest.matchState) return;
+      if (latest.actionSeq !== seq) return;
+      const latestMatch = latest.matchState;
+      try {
+        if (latestMatch.phase === 'awaiting_roll') {
+          const rolled = rollFairDice(latestMatch);
+          const nextMatch = applyDiceRoll(latestMatch, rolled);
+          runTurnAction(
+            {
+              type: 'roll',
+              actorUid: activeSeat?.uid ?? null,
+              actorColor: activeColor,
+              diceValue: rolled,
+              tokenId: null,
+              autoPlayed: true,
+            },
+            nextMatch
+          );
+        } else if (latestMatch.phase === 'awaiting_move') {
+          const chosen = chooseBotMove(latestMatch);
+          if (!chosen) return;
+          const nextMatch = applyMove(latestMatch, chosen.tokenId);
+          runTurnAction(
+            {
+              type: 'move',
+              actorUid: activeSeat?.uid ?? null,
+              actorColor: activeColor,
+              diceValue: latestMatch.diceValue,
+              tokenId: chosen.tokenId,
+              autoPlayed: true,
+            },
+            nextMatch
+          );
+        }
+      } catch (err) {
+        console.error('[turnAction] AFK/disconnect auto-play threw:', err);
+        setError(err instanceof Error ? err.message : 'Auto-play failed.');
       }
     }, waitMs);
 
     return cleanupTimers(id);
-  }, [room, isHost, myUid]);
+  }, [
+    room?.roomCode,
+    room?.status,
+    room?.actionSeq,
+    room?.matchState?.phase,
+    room?.turnDeadlineMs,
+    isHost,
+    myUid,
+    activeSeatIsBot,
+    activeSeatConnected,
+    activeSeatDisconnectedAtMs,
+  ]);
 
   // Host Authority: Quick 5-Minute Mode server-clock expiration
   useEffect(() => {
