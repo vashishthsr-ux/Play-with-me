@@ -187,6 +187,17 @@ export function useLudoOnlineRoom({
 
   const autoJoinAttemptedRef = useRef<string | null>(null);
   const hostActionLockRef = useRef<number>(-1);
+  const humanActionInFlightRef = useRef(false);
+  const lastMatchIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const matchId = room?.matchState?.matchId ?? null;
+    if (matchId !== lastMatchIdRef.current) {
+      lastMatchIdRef.current = matchId;
+      hostActionLockRef.current = -1;
+      humanActionInFlightRef.current = false;
+    }
+  }, [room?.matchState?.matchId]);
 
   const clearError = useCallback(() => setError(null), []);
 
@@ -196,6 +207,8 @@ export function useLudoOnlineRoom({
     setMySeatIndex(null);
     setStarting(false);
     hostActionLockRef.current = -1;
+    humanActionInFlightRef.current = false;
+    lastMatchIdRef.current = null;
   }, []);
 
   const joinPrivateRoom = useCallback(
@@ -447,33 +460,46 @@ export function useLudoOnlineRoom({
     }
   }, [myUid]);
 
+  const waitingHumanCount =
+    room?.status === 'waiting'
+      ? getOrderedSeats(room.seats).filter((s) => !s.isBot && Boolean(s.uid)).length
+      : 0;
+
   // Public Matchmaking auto-start (immediate when full, or bot backfill at 10s server deadline)
   useEffect(() => {
-    if (!room || !isHost || room.visibility !== 'public' || room.status !== 'waiting') return;
+    const currentRoom = roomRef.current;
+    if (!currentRoom || !isHost || currentRoom.visibility !== 'public' || currentRoom.status !== 'waiting') {
+      return;
+    }
 
-    const humanCount = getOrderedSeats(room.seats).filter((s) => !s.isBot && Boolean(s.uid)).length;
     const triggerStart = async () => {
       const latest = roomRef.current;
       if (!latest || latest.status !== 'waiting' || latest.hostUid !== myUid) return;
-      const { seatsMap, engineSeats } = buildFinalSeatsForStart(latest, true);
-      const initialMatch = createOnlineMatchState(
-        {
-          mode: 'online_match',
-          speed: (latest.speed === 'quick_5m' ? 'quick_5m' : 'classic') as LudoSpeed,
-          seats: engineSeats,
-          matchId: `ludo-${latest.roomCode}-${serverNow()}`,
-        },
-        serverNow()
-      );
-      await startRoomMatch(latest.roomCode, seatsMap, initialMatch);
+      try {
+        const { seatsMap, engineSeats } = buildFinalSeatsForStart(latest, true);
+        const initialMatch = createOnlineMatchState(
+          {
+            mode: 'online_match',
+            speed: (latest.speed === 'quick_5m' ? 'quick_5m' : 'classic') as LudoSpeed,
+            seats: engineSeats,
+            matchId: `ludo-${latest.roomCode}-${serverNow()}`,
+          },
+          serverNow()
+        );
+        await startRoomMatch(latest.roomCode, seatsMap, initialMatch);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to start matchmaking match.';
+        console.error('[matchmakingAutoStart] error:', err);
+        setError(msg);
+      }
     };
 
-    if (humanCount >= room.maxPlayers) {
+    if (waitingHumanCount >= currentRoom.maxPlayers) {
       void triggerStart();
       return;
     }
 
-    const deadline = room.matchmakingDeadlineMs;
+    const deadline = currentRoom.matchmakingDeadlineMs;
     if (!deadline) return;
     const delayMs = Math.max(0, deadline - serverNow());
     const id = window.setTimeout(() => {
@@ -481,7 +507,16 @@ export function useLudoOnlineRoom({
     }, delayMs);
 
     return () => window.clearTimeout(id);
-  }, [room, isHost, myUid]);
+  }, [
+    room?.roomCode,
+    room?.status,
+    room?.visibility,
+    room?.matchmakingDeadlineMs,
+    room?.maxPlayers,
+    waitingHumanCount,
+    isHost,
+    myUid,
+  ]);
 
   const activeTurnColor =
     room?.status === 'playing' && room.matchState
@@ -703,6 +738,7 @@ export function useLudoOnlineRoom({
     return cleanupTimers(id);
   }, [
     room?.roomCode,
+    room?.matchState?.matchId,
     room?.status,
     room?.actionSeq,
     room?.matchState?.phase,
@@ -738,7 +774,10 @@ export function useLudoOnlineRoom({
           autoPlayed: false,
         },
         resolved
-      );
+      ).catch((err) => {
+        console.error('[quickModeExpire] failed:', err);
+        setError(err instanceof Error ? err.message : 'Failed to end timed match.');
+      });
     }, Math.max(250, remaining * 1000 + 250));
 
     return () => window.clearTimeout(id);
@@ -761,6 +800,7 @@ export function useLudoOnlineRoom({
   }, [room?.roomCode, room?.status, room?.finishedAtMs, isHost]);
 
   const submitHumanRoll = useCallback(async () => {
+    if (humanActionInFlightRef.current) return;
     const current = roomRef.current;
     if (!current || !myUid || !myColor || current.status !== 'playing' || !current.matchState) {
       return;
@@ -768,25 +808,34 @@ export function useLudoOnlineRoom({
     const match = current.matchState;
     if (match.phase !== 'awaiting_roll' || getCurrentPlayerColor(match) !== myColor) return;
 
-    const rolled = rollFairDice(match);
-    const nextMatch = applyDiceRoll(match, rolled);
-    await publishRoomAction(
-      current.roomCode,
-      current.actionSeq,
-      {
-        type: 'roll',
-        actorUid: myUid,
-        actorColor: myColor,
-        diceValue: rolled,
-        tokenId: null,
-        autoPlayed: false,
-      },
-      nextMatch
-    );
+    humanActionInFlightRef.current = true;
+    try {
+      const rolled = rollFairDice(match);
+      const nextMatch = applyDiceRoll(match, rolled);
+      await publishRoomAction(
+        current.roomCode,
+        current.actionSeq,
+        {
+          type: 'roll',
+          actorUid: myUid,
+          actorColor: myColor,
+          diceValue: rolled,
+          tokenId: null,
+          autoPlayed: false,
+        },
+        nextMatch
+      );
+    } catch (err) {
+      console.error('[submitHumanRoll] failed:', err);
+      setError(err instanceof Error ? err.message : 'Could not roll dice. Please try again.');
+    } finally {
+      humanActionInFlightRef.current = false;
+    }
   }, [myUid, myColor]);
 
   const submitHumanMove = useCallback(
     async (tokenId: string) => {
+      if (humanActionInFlightRef.current) return;
       const current = roomRef.current;
       if (!current || !myUid || !myColor || current.status !== 'playing' || !current.matchState) {
         return;
@@ -795,20 +844,28 @@ export function useLudoOnlineRoom({
       if (match.phase !== 'awaiting_move' || getCurrentPlayerColor(match) !== myColor) return;
       if (!match.validMoves.some((m) => m.tokenId === tokenId)) return;
 
-      const nextMatch = applyMove(match, tokenId);
-      await publishRoomAction(
-        current.roomCode,
-        current.actionSeq,
-        {
-          type: 'move',
-          actorUid: myUid,
-          actorColor: myColor,
-          diceValue: match.diceValue,
-          tokenId,
-          autoPlayed: false,
-        },
-        nextMatch
-      );
+      humanActionInFlightRef.current = true;
+      try {
+        const nextMatch = applyMove(match, tokenId);
+        await publishRoomAction(
+          current.roomCode,
+          current.actionSeq,
+          {
+            type: 'move',
+            actorUid: myUid,
+            actorColor: myColor,
+            diceValue: match.diceValue,
+            tokenId,
+            autoPlayed: false,
+          },
+          nextMatch
+        );
+      } catch (err) {
+        console.error('[submitHumanMove] failed:', err);
+        setError(err instanceof Error ? err.message : 'Could not move token. Please try again.');
+      } finally {
+        humanActionInFlightRef.current = false;
+      }
     },
     [myUid, myColor]
   );
@@ -867,7 +924,14 @@ export function useLudoOnlineRoom({
       },
       serverNow()
     );
-    await rematchPrivateRoom(current.roomCode, current.seats, freshMatch);
+    hostActionLockRef.current = -1;
+    humanActionInFlightRef.current = false;
+    try {
+      await rematchPrivateRoom(current.roomCode, current.seats, freshMatch);
+    } catch (err) {
+      console.error('[triggerPrivateRematch] failed:', err);
+      setError(err instanceof Error ? err.message : 'Could not start rematch.');
+    }
   }, []);
 
   return {
