@@ -1,4 +1,4 @@
-import { get, ref, remove, runTransaction, set } from 'firebase/database';
+import { get, onValue, ref, remove, runTransaction, set } from 'firebase/database';
 import { getFirebaseDatabase, serverNow } from './firebase';
 import { isRoomStale, MATCHMAKING_COUNTDOWN_MS } from './normalizer';
 import { createRoom, joinRoom } from './roomService';
@@ -98,26 +98,88 @@ export async function findOrCreateMatchmakingRoom<TMatchState = unknown>(
     const entryRef = ref(db, `matchmaking/${params.gameId}/${bucketKey}/${candidate.roomCode}`);
     const now = serverNow();
 
-    const reservation = await runTransaction(
-      entryRef,
-      (current) => {
-        if (!current || typeof current !== 'object') return undefined;
-        const entry = current as MatchmakingEntry;
-        if (entry.status !== 'waiting' || entry.seatedCount >= entry.maxPlayers) {
-          return undefined;
-        }
-        const nextCount = entry.seatedCount + 1;
-        return {
-          ...entry,
-          seatedCount: nextCount,
-          status: nextCount >= entry.maxPlayers ? 'locked' : 'waiting',
-          updatedAtMs: now,
-        };
-      },
-      { applyLocally: false }
-    );
+    if (candidate.hostUid === params.uid) {
+      // Already hosting this waiting room; rejoin directly without incrementing seatedCount
+      try {
+        const joined = await joinRoom<TMatchState>(
+          {
+            roomCode: candidate.roomCode,
+            expectedGameId: params.gameId,
+            uid: params.uid,
+            profile: params.profile,
+            getSeatColors: params.getSeatColors,
+          },
+          normalizeMatchState
+        );
+        return { room: joined.room, seatIndex: joined.seatIndex, created: false };
+      } catch {
+        await removeMatchmakingEntry(params.gameId, bucketKey, candidate.roomCode);
+        continue;
+      }
+    }
 
-    if (!reservation.committed) continue;
+    let stopPriming: () => void = () => {};
+    let reserved = false;
+    try {
+      const entryExists = await new Promise<boolean>((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            reject(new Error('Timed out while reserving matchmaking seat.'));
+          }
+        }, 8000);
+
+        stopPriming = onValue(
+          entryRef,
+          (snap) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(snap.exists());
+            }
+          },
+          (err) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              reject(err);
+            }
+          }
+        );
+      });
+
+      if (!entryExists) {
+        await removeMatchmakingEntry(params.gameId, bucketKey, candidate.roomCode);
+        continue;
+      }
+
+      const reservation = await runTransaction(
+        entryRef,
+        (current) => {
+          if (!current || typeof current !== 'object') return undefined;
+          const entry = current as MatchmakingEntry;
+          if (entry.status !== 'waiting' || entry.seatedCount >= entry.maxPlayers) {
+            return undefined;
+          }
+          const nextCount = entry.seatedCount + 1;
+          return {
+            ...entry,
+            seatedCount: nextCount,
+            status: nextCount >= entry.maxPlayers ? 'locked' : 'waiting',
+            updatedAtMs: now,
+          };
+        },
+        { applyLocally: false }
+      );
+      reserved = reservation.committed;
+    } catch {
+      continue;
+    } finally {
+      stopPriming();
+    }
+
+    if (!reserved) continue;
 
     try {
       const joined = await joinRoom<TMatchState>(
