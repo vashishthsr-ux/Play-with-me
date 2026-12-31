@@ -756,12 +756,41 @@ export async function rematchPrivateRoom<TMatchState>(
   const db = getFirebaseDatabase();
   const roomRef = ref(db, `rooms/${roomCode}`);
 
-  const tx = await runTransaction(roomRef, (currentRaw) => {
-    const current = normalizeRoomRecord<TMatchState>(currentRaw);
-    if (!current || current.visibility !== 'private') return undefined;
-    const now = serverNow();
-    return {
-      ...current,
+  const currentRaw = await new Promise<unknown>((resolve, reject) => {
+    let settled = false;
+    let unsubscribe: (() => void) | null = null;
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
+      cb();
+    };
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error('Timed out while preparing rematch.')));
+    }, 10000);
+
+    const unsub = onValue(
+      roomRef,
+      (snapshot) => finish(() => resolve(snapshot.exists() ? snapshot.val() : null)),
+      (error) => finish(() => reject(error))
+    );
+    if (settled) {
+      unsub();
+    } else {
+      unsubscribe = unsub;
+    }
+  });
+
+  const current = normalizeRoomRecord<TMatchState>(currentRaw);
+  if (!current || current.visibility !== 'private') return false;
+
+  const now = serverNow();
+  const payload = JSON.parse(
+    JSON.stringify({
       status: 'playing',
       seats: nextSeats,
       matchState: freshMatchState,
@@ -770,12 +799,13 @@ export async function rematchPrivateRoom<TMatchState>(
       turnDeadlineMs: now + TURN_AFK_TIMEOUT_MS,
       actionSeq: 0,
       lastAction: null,
-      reactions: {},
+      reactions: null,
       updatedAtMs: now,
-    };
-  });
+    })
+  ) as Record<string, unknown>;
 
-  return tx.committed;
+  await update(roomRef, payload);
+  return true;
 }
 
 /** Cancels onDisconnect() handlers first, then deletes the room and any leftover matchmaking entry. */
