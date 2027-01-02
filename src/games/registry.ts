@@ -11,6 +11,7 @@ export interface GameRegistryEntry {
   playersLabel: string;
   durationLabel: string;
   status: GameStatus;
+  modeLabel?: string;
 }
 
 export const GAME_REGISTRY: readonly GameRegistryEntry[] = [
@@ -34,7 +35,8 @@ export const GAME_REGISTRY: readonly GameRegistryEntry[] = [
       'Climb lucky ladders, dodge sneaky serpents, and race to tile 100 in rapid-fire matches.',
     playersLabel: '2–4 Players',
     durationLabel: '3–8 min',
-    status: 'coming_soon',
+    status: 'live',
+    modeLabel: 'Offline · Bots & Pass & Play',
   },
   {
     id: 'dots-and-boxes',
@@ -43,8 +45,9 @@ export const GAME_REGISTRY: readonly GameRegistryEntry[] = [
     icon: 'dots-and-boxes',
     description:
       'Connect adjacent dots, trigger chain combos, and claim more neon boxes than your rival.',
-    playersLabel: '2 Players',
+    playersLabel: '2–4 Players',
     durationLabel: '2–5 min',
-    status: 'coming_soon',
+    status: 'live',
+    modeLabel: 'Offline · Bots & Pass & Play',
   },
 ] as const;

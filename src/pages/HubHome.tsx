@@ -194,6 +194,11 @@ export function HubHome() {
                     <h3 className="text-lg font-extrabold text-white group-hover:text-amber-300 transition-colors">
                       {game.name}
                     </h3>
+                    {game.modeLabel && (
+                      <p className="mt-1 inline-flex w-fit items-center rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                        {game.modeLabel}
+                      </p>
+                    )}
                     <p className="mt-1 flex-1 text-xs sm:text-sm text-slate-400 leading-relaxed">
                       {game.description}
                     </p>
